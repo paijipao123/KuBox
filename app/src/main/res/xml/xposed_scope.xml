@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Hook 作用域:仅酷狗音乐(全部进程,入口内再过滤主进程) -->
+<xposedscope>
+    <xposedscope>com.kugou.android</xposedscope>
+</xposedscope>

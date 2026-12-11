@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">KuBox</string>
+    <string name="module_description">酷狗音乐 UI 净化:屏蔽下滑金币中心、隐藏视频/会员专区 tab、悬浮玻璃底栏、内置日志</string>
+</resources>

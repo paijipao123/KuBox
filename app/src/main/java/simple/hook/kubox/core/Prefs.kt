@@ -1,0 +1,95 @@
+package simple.hook.kubox.core
+
+import android.os.Environment
+import java.io.File
+import java.util.Properties
+
+/**
+ * KuBox 配置:共享目录下的 config.prop(酷狗进程与模块 App 读写同一份)。
+ *
+ * 路径:/sdcard/Android/data/com.kugou.android/files/KuBox/config.prop
+ * - 酷狗进程:应用专属外部目录,无需授权可读;
+ * - 模块 App:需「所有文件访问」权限才能写(设置页引导开启)。
+ *
+ * 读取带 mtime 缓存:设置页改开关后,酷狗进程下一次回调即生效,无需重启
+ * (玻璃底栏的挂载/卸载除外,见 GlassDock)。
+ */
+object Prefs {
+
+    const val PKG_KUGOU = "com.kugou.android"
+
+    // 开关 key 与默认值(第一期)
+    const val KEY_BLOCK_MINE_PULL = "block_mine_pull"       // 我的页下滑金币中心,默认开
+    const val KEY_BLOCK_ERLOU = "block_erlou"               // 首页二楼,默认关(用户未明确要求)
+    const val KEY_HIDE_VIP_TAB = "hide_vip_tab"             // 隐藏会员专区 tab,默认开
+    const val KEY_HIDE_SHORTPLAY_TAB = "hide_shortplay_tab" // 隐藏视频 tab,默认开
+    const val KEY_GLASS_DOCK = "glass_dock"                 // 悬浮玻璃底栏,默认关(高风险项)
+    const val KEY_THEME_ENABLED = "theme_enabled"           // 自定义主题(本期占位),默认关
+    const val KEY_LOG_ENABLED = "log_enabled"               // 内置日志总开关,默认开
+    const val KEY_LOG_DEBUG = "log_debug"                   // DEBUG 级,默认关
+
+    private val DEFAULTS = mapOf(
+        KEY_BLOCK_MINE_PULL to true,
+        KEY_BLOCK_ERLOU to false,
+        KEY_HIDE_VIP_TAB to true,
+        KEY_HIDE_SHORTPLAY_TAB to true,
+        KEY_GLASS_DOCK to false,
+        KEY_THEME_ENABLED to false,
+        KEY_LOG_ENABLED to true,
+        KEY_LOG_DEBUG to false
+    )
+
+    /** KuBox 共享目录(配置 + 日志)。 */
+    fun sharedDir(): File {
+        @Suppress("DEPRECATION")
+        val root = Environment.getExternalStorageDirectory()
+        return File(root, "Android/data/$PKG_KUGOU/files/KuBox")
+    }
+
+    fun configFile(): File = File(sharedDir(), "config.prop")
+    fun logDir(): File = File(sharedDir(), "logs")
+
+    @Volatile private var cache: Properties? = null
+    @Volatile private var cacheMtime: Long = -1L
+
+    private fun load(): Properties {
+        val f = configFile()
+        val mtime = if (f.exists()) f.lastModified() else 0L
+        val hit = cache
+        if (hit != null && mtime == cacheMtime) return hit
+        val p = Properties()
+        try {
+            if (f.exists()) f.inputStream().use { p.load(it.reader(Charsets.UTF_8)) }
+        } catch (t: Throwable) {
+            // 读不到就用默认值,fail-soft
+        }
+        cache = p
+        cacheMtime = mtime
+        return p
+    }
+
+    fun get(key: String): Boolean {
+        val v = load().getProperty(key) ?: return DEFAULTS[key] ?: false
+        return v.trim().equals("true", ignoreCase = true) || v.trim() == "1"
+    }
+
+    /** 设置页写入(模块进程调用)。返回是否成功。 */
+    fun set(key: String, value: Boolean): Boolean {
+        return try {
+            val dir = sharedDir()
+            if (!dir.exists()) dir.mkdirs()
+            val p = Properties()
+            val f = configFile()
+            if (f.exists()) f.inputStream().use { p.load(it.reader(Charsets.UTF_8)) }
+            p.setProperty(key, value.toString())
+            f.outputStream().use { p.store(it.writer(Charsets.UTF_8), "KuBox config") }
+            cache = null
+            cacheMtime = -1L
+            true
+        } catch (t: Throwable) {
+            false
+        }
+    }
+
+    fun defaults(): Map<String, Boolean> = DEFAULTS
+}

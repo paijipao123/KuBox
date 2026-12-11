@@ -7,9 +7,14 @@ import java.util.Properties
 /**
  * KuBox 配置:共享目录下的 config.prop(酷狗进程与模块 App 读写同一份)。
  *
- * 路径:/sdcard/Android/data/com.kugou.android/files/KuBox/config.prop
- * - 酷狗进程:应用专属外部目录,无需授权可读;
- * - 模块 App:需「所有文件访问」权限才能写(设置页引导开启)。
+ * 路径:/sdcard/Android/media/com.kugou.android/KuBox/config.prop
+ * - 酷狗进程:自己的应用专属 media 目录,无需授权可读写;
+ * - 模块 App:需「所有文件访问」权限才能读写(设置页引导开启)。
+ *
+ * 注意不能用 Android/data/<pkg>/files:Android 11+ 起「所有文件访问」
+ * 明确不包含其他 App 的 Android/data 与 Android/obb 目录,模块 App
+ * 写酷狗专属目录会被系统拒绝(v0.1.0 真机 bug);Android/media 不在
+ * 排除名单内,两边都能通。
  *
  * 读取带 mtime 缓存:设置页改开关后,酷狗进程下一次回调即生效,无需重启
  * (玻璃底栏的挂载/卸载除外,见 GlassDock)。
@@ -43,7 +48,7 @@ object Prefs {
     fun sharedDir(): File {
         @Suppress("DEPRECATION")
         val root = Environment.getExternalStorageDirectory()
-        return File(root, "Android/data/$PKG_KUGOU/files/KuBox")
+        return File(root, "Android/media/$PKG_KUGOU/KuBox")
     }
 
     fun configFile(): File = File(sharedDir(), "config.prop")
@@ -73,11 +78,18 @@ object Prefs {
         return v.trim().equals("true", ignoreCase = true) || v.trim() == "1"
     }
 
-    /** 设置页写入(模块进程调用)。返回是否成功。 */
+    /** 最近一次写入失败原因(设置页 toast 诊断用)。 */
+    @Volatile var lastError: String? = null
+        private set
+
+    /** 设置页写入(模块进程调用)。返回是否成功,失败原因见 [lastError]。 */
     fun set(key: String, value: Boolean): Boolean {
         return try {
             val dir = sharedDir()
-            if (!dir.exists()) dir.mkdirs()
+            if (!dir.exists() && !dir.mkdirs() && !dir.exists()) {
+                lastError = "无法创建目录 ${dir.absolutePath}"
+                return false
+            }
             val p = Properties()
             val f = configFile()
             if (f.exists()) f.inputStream().use { p.load(it.reader(Charsets.UTF_8)) }
@@ -85,8 +97,10 @@ object Prefs {
             f.outputStream().use { p.store(it.writer(Charsets.UTF_8), "KuBox config") }
             cache = null
             cacheMtime = -1L
+            lastError = null
             true
         } catch (t: Throwable) {
+            lastError = "${t.javaClass.simpleName}: ${t.message}"
             false
         }
     }

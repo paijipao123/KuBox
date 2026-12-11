@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- LSPosed 作用域:仅酷狗音乐,不含其他任何应用 -->
+    <string-array name="xposed_scope">
+        <item>com.kugou.android</item>
+    </string-array>
+</resources>

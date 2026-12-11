@@ -12,7 +12,7 @@ import java.util.concurrent.atomic.AtomicLong
 /**
  * KuBox 内置日志:模块自己落盘、自己查看,不依赖 LSPosed 导出。
  *
- * - 位置:[Prefs.logDir] = /sdcard/Android/data/com.kugou.android/files/KuBox/logs/
+ * - 位置:[Prefs.logDir] = /sdcard/Android/media/com.kugou.android/KuBox/logs/
  * - 分级 D/I/W/E;DEBUG 默认关(设置页开关),总开关默认开;
  * - 按天分文件 kubox-yyyyMMdd.log,单文件超 2MB 滚动为 .1,保留 7 天自动清理;
  * - hook 命中计数:count(tag) 累计,每满 100 次汇总一行,便于对照「装了没生效」;

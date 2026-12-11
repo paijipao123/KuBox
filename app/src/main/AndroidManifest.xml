@@ -2,8 +2,9 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- 配置与日志放在酷狗专属外部目录 Android/data/com.kugou.android/files/KuBox/,
-         酷狗进程可直接读写;模块 App 读写同一路径需「所有文件访问」权限(用户手动开一次)。 -->
+    <!-- 配置与日志放在 Android/media/com.kugou.android/KuBox/:
+         酷狗进程对自己的 media 目录可直接读写;模块 App 凭「所有文件访问」读写同一路径。
+         不能用 Android/data/<pkg>:所有文件访问不包含其他 App 的 data/obb 目录。 -->
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
@@ -27,10 +28,11 @@
         <meta-data
             android:name="xposedminversion"
             android:value="93" />
-        <!-- Hook 作用域:仅酷狗音乐 -->
+        <!-- Hook 作用域:仅酷狗音乐。LSPosed 认 string-array 资源格式;
+             旧 @xml/<xposedscope> 写法框架解析不到,作用域列表会放开全部应用。 -->
         <meta-data
             android:name="xposedscope"
-            android:resource="@xml/xposed_scope" />
+            android:resource="@array/xposed_scope" />
 
         <!-- 设置页:桌面图标 + LSPosed 模块页均可进入 -->
         <activity

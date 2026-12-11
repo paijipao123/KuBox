@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.Settings
+import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.LinearLayout
@@ -35,6 +36,28 @@ class SettingsActivity : Activity() {
         Item(Prefs.KEY_LOG_DEBUG, "DEBUG 日志", "更详细的定位/命中记录,默认关")
     )
 
+    private var bannerText: TextView? = null
+    private var bannerButton: Button? = null
+    private val switches = mutableListOf<Pair<Item, Switch>>()
+    /** 程序化改开关状态时抑制监听,避免回滚/刷新触发重复写入。 */
+    private var suppressSwitchEvents = false
+
+    override fun onResume() {
+        super.onResume()
+        // 从系统权限页返回后必须重查:授权状态可能已变(v0.1.0 只在 onCreate
+        // 查一次,授权后警告条不消失)。同时按配置文件刷新各开关状态。
+        refreshPermissionBanner()
+        suppressSwitchEvents = true
+        for ((item, sw) in switches) sw.isChecked = Prefs.get(item.key)
+        suppressSwitchEvents = false
+    }
+
+    private fun refreshPermissionBanner() {
+        val show = !hasFileAccess()
+        bannerText?.visibility = if (show) View.VISIBLE else View.GONE
+        bannerButton?.visibility = if (show) View.VISIBLE else View.GONE
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val root = LinearLayout(this).apply {
@@ -52,17 +75,19 @@ class SettingsActivity : Activity() {
             setPadding(0, dp(4), 0, dp(16))
         })
 
-        if (!hasFileAccess()) {
-            root.addView(TextView(this).apply {
-                text = "⚠ 未授予「所有文件访问」权限,开关无法写入共享配置。点下方按钮开启一次即可。"
-                textSize = 13f
-                setPadding(0, 0, 0, dp(8))
-            })
-            root.addView(Button(this).apply {
-                text = "授予文件访问权限"
-                setOnClickListener { requestFileAccess() }
-            })
+        // 警告条常驻视图树,显隐由 refreshPermissionBanner 按实时权限状态控制
+        bannerText = TextView(this).apply {
+            text = "⚠ 未授予「所有文件访问」权限,开关无法写入共享配置。点下方按钮开启一次即可。"
+            textSize = 13f
+            setPadding(0, 0, 0, dp(8))
         }
+        root.addView(bannerText)
+        bannerButton = Button(this).apply {
+            text = "授予文件访问权限"
+            setOnClickListener { requestFileAccess() }
+        }
+        root.addView(bannerButton)
+        refreshPermissionBanner()
 
         for (item in items) {
             val row = LinearLayout(this).apply {
@@ -74,14 +99,22 @@ class SettingsActivity : Activity() {
                 textSize = 16f
                 isChecked = Prefs.get(item.key)
                 setOnCheckedChangeListener { _, checked ->
+                    if (suppressSwitchEvents) return@setOnCheckedChangeListener
                     if (Prefs.set(item.key, checked)) {
                         toast("${item.title} ${if (checked) "已开启" else "已关闭"}")
                     } else {
-                        toast("写入失败,请先授予文件访问权限")
+                        val why = Prefs.lastError
+                        toast(
+                            if (!hasFileAccess()) "写入失败,请先授予文件访问权限"
+                            else "写入失败${if (why != null) ":$why" else ""}"
+                        )
+                        suppressSwitchEvents = true
                         isChecked = !checked
+                        suppressSwitchEvents = false
                     }
                 }
             }
+            switches.add(item to sw)
             row.addView(sw)
             row.addView(TextView(this).apply {
                 text = item.desc

@@ -1,14 +1,29 @@
 package simple.hook.kubox.core
 
-import de.robv.android.xposed.XC_MethodHook
-import de.robv.android.xposed.XposedBridge
+import io.github.libxposed.api.XposedInterface
 import java.lang.reflect.Method
 
 /**
  * Hook 工具:统一 fail-soft。定位失败只记日志,绝不让酷狗崩。
  * 类名直达(酷狗类名基本可读),方法按名+参数个数匹配,防小版本签名漂移。
+ *
+ * 底层为现代 libxposed API 102(XposedInterface.hook + intercept 链),
+ * 对上层功能暴露与旧版一致的 before/after + param 抽象,功能代码不用改。
  */
 object HookUtil {
+
+    /** 由 HookEntry.onModuleLoaded 注入;未注入时 hook() 直接返回 0。 */
+    @Volatile
+    var xposed: XposedInterface? = null
+
+    /** before/after 回调看到的参数视图。 */
+    class HookParam(
+        val thisObject: Any?,
+        val args: Array<Any?>
+    ) {
+        /** after 可改写返回值。 */
+        var result: Any? = null
+    }
 
     fun findClass(cl: ClassLoader, name: String): Class<*>? = try {
         Class.forName(name, false, cl)
@@ -43,9 +58,14 @@ object HookUtil {
         className: String,
         methodName: String,
         paramCount: Int = -1,
-        before: ((XC_MethodHook.MethodHookParam) -> Any?)? = null,
-        after: ((XC_MethodHook.MethodHookParam) -> Unit)? = null
+        before: ((HookParam) -> Any?)? = null,
+        after: ((HookParam) -> Unit)? = null
     ): Int {
+        val xp = xposed
+        if (xp == null) {
+            KuLog.w("HookUtil", "XposedInterface 未注入,跳过 $className#$methodName")
+            return 0
+        }
         val clazz = findClass(cl, className) ?: return 0
         val methods = findMethods(clazz, methodName, paramCount)
         if (methods.isEmpty()) {
@@ -56,26 +76,32 @@ object HookUtil {
         for (m in methods) {
             try {
                 m.isAccessible = true
-                XposedBridge.hookMethod(m, object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        if (before == null) return
-                        try {
-                            val r = before(param)
-                            if (r != null) param.result = if (r === SKIP) null else r
-                        } catch (t: Throwable) {
-                            KuLog.e("HookUtil", "before 异常 $className#$methodName", t)
+                xp.hook(m)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept { chain ->
+                        val param = HookParam(
+                            chain.thisObject,
+                            chain.args.toTypedArray()
+                        )
+                        if (before != null) {
+                            val r = try {
+                                before(param)
+                            } catch (t: Throwable) {
+                                KuLog.e("HookUtil", "before 异常 $className#$methodName", t)
+                                null
+                            }
+                            if (r != null) return@intercept if (r === SKIP) null else r
                         }
-                    }
-
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        if (after == null) return
-                        try {
-                            after(param)
-                        } catch (t: Throwable) {
-                            KuLog.e("HookUtil", "after 异常 $className#$methodName", t)
+                        param.result = chain.proceed()
+                        if (after != null) {
+                            try {
+                                after(param)
+                            } catch (t: Throwable) {
+                                KuLog.e("HookUtil", "after 异常 $className#$methodName", t)
+                            }
                         }
+                        param.result
                     }
-                })
                 ok++
             } catch (t: Throwable) {
                 KuLog.e("HookUtil", "hook 失败 $className#$methodName", t)

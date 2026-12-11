@@ -29,7 +29,8 @@ object KuLog {
         Thread(r, "KuBox-Log").apply { isDaemon = true }
     }
     private val counters = ConcurrentHashMap<String, AtomicLong>()
-    @Volatile private var cleanedUp = false
+    /** 上次清理的日期(yyyyMMdd);跨天后重新清理,不只跑进程首日。 */
+    @Volatile private var lastCleanupDay = ""
 
     private fun ts(): String =
         SimpleDateFormat("MM-dd HH:mm:ss.SSS", Locale.US).format(Date())
@@ -67,8 +68,9 @@ object KuLog {
                 try {
                     val dir = Prefs.logDir()
                     if (!dir.exists()) dir.mkdirs()
-                    if (!cleanedUp) {
-                        cleanedUp = true
+                    val day = SimpleDateFormat("yyyyMMdd", Locale.US).format(Date())
+                    if (day != lastCleanupDay) {
+                        lastCleanupDay = day
                         cleanupOld(dir)
                     }
                     val f = todayFile()

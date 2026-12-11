@@ -2,13 +2,14 @@ package simple.hook.kubox
 
 import android.app.Application
 import android.content.Context
-import de.robv.android.xposed.IXposedHookLoadPackage
-import de.robv.android.xposed.XC_MethodHook
-import de.robv.android.xposed.XposedBridge
-import de.robv.android.xposed.callbacks.XC_LoadPackage
+import io.github.libxposed.api.XposedInterface
+import io.github.libxposed.api.XposedModule
+import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam
+import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam
 import simple.hook.kubox.core.BottomTabHook
 import simple.hook.kubox.core.ErlouHook
 import simple.hook.kubox.core.GlassDock
+import simple.hook.kubox.core.HookUtil
 import simple.hook.kubox.core.KuLog
 import simple.hook.kubox.core.Prefs
 import simple.hook.kubox.core.ThemeHook
@@ -20,12 +21,15 @@ import java.util.concurrent.atomic.AtomicBoolean
  * 架构:全部功能内置于模块本体(WAuxiliary/WeKit 式内置功能 + 设置开关),
  * 不做插件宿主/BeanShell 导入。每项功能独立开关,见 Prefs / 设置页。
  *
- * 时序:handleLoadPackage 只挂 Application.onCreate,等酷狗主进程就绪后
+ * 框架:现代 libxposed API 102,声明在 META-INF/xposed/
+ * (java_init.list / scope.list / module.prop,staticScope=true 锁死仅酷狗)。
+ *
+ * 时序:onPackageReady 只挂 Application.onCreate,等酷狗主进程就绪后
  * 用真实 classLoader 安装各功能 hook;仅主进程,子进程直接放行。
  * 全部 fail-soft:任何一步失败只记内置日志,绝不让酷狗崩。
  * 只做 view 层/配置层净化,不碰会员权益、金币收益、播放与广告 SDK。
  */
-class HookEntry : IXposedHookLoadPackage {
+class HookEntry : XposedModule() {
 
     companion object {
         private val initialized = AtomicBoolean(false)
@@ -33,21 +37,29 @@ class HookEntry : IXposedHookLoadPackage {
         private const val TESTED_VERSION = "20.9.4"
     }
 
-    override fun handleLoadPackage(lpparam: XC_LoadPackage.LoadPackageParam) {
-        if (lpparam.packageName != Prefs.PKG_KUGOU) return
-        if (lpparam.processName != Prefs.PKG_KUGOU) return // 仅主进程
+    @Volatile
+    private var processName: String = ""
+
+    override fun onModuleLoaded(param: ModuleLoadedParam) {
+        processName = param.processName
+        HookUtil.xposed = this
+    }
+
+    override fun onPackageReady(param: PackageReadyParam) {
+        if (param.packageName != Prefs.PKG_KUGOU) return
+        if (processName != Prefs.PKG_KUGOU) return // 仅主进程
+        if (!param.isFirstPackage) return
 
         try {
-            XposedBridge.hookMethod(
-                Application::class.java.getDeclaredMethod("onCreate"),
-                object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        if (!initialized.compareAndSet(false, true)) return
-                        val app = param.thisObject as? Application ?: return
-                        init(app)
+            hook(Application::class.java.getDeclaredMethod("onCreate"))
+                .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                .intercept { chain ->
+                    val result = chain.proceed()
+                    if (initialized.compareAndSet(false, true)) {
+                        (chain.thisObject as? Application)?.let { init(it) }
                     }
+                    result
                 }
-            )
         } catch (t: Throwable) {
             // 入口挂载失败也不能影响宿主启动
             try {

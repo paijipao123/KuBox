@@ -114,12 +114,16 @@ class LogViewerActivity : Activity() {
         }
         titleView.text = "${f.name}  (${index + 1}/${files.size},${f.length() / 1024} KB)"
         rawText = try {
-            // 只读尾部 512KB,防大文件卡 UI
-            val bytes = f.readBytes()
-            val tail = if (bytes.size > 512 * 1024) {
-                bytes.copyOfRange(bytes.size - 512 * 1024, bytes.size)
-            } else bytes
-            String(tail, Charsets.UTF_8)
+            // 只读尾部 512KB(RandomAccessFile seek),不全量读入内存
+            val maxTail = 512 * 1024
+            java.io.RandomAccessFile(f, "r").use { raf ->
+                val len = raf.length()
+                val start = if (len > maxTail) len - maxTail else 0L
+                raf.seek(start)
+                val buf = ByteArray((len - start).toInt())
+                raf.readFully(buf)
+                String(buf, Charsets.UTF_8)
+            }
         } catch (t: Throwable) {
             "读取失败:${t.message}(可能未授予文件访问权限)"
         }

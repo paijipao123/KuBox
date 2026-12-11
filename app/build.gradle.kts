@@ -11,8 +11,8 @@ android {
         applicationId = "simple.hook.kubox"
         minSdk = 26
         targetSdk = 34
-        versionCode = 2
-        versionName = "0.1.1"
+        versionCode = 3
+        versionName = "0.2.0"
     }
 
     buildTypes {
@@ -39,7 +39,7 @@ android {
     packaging {
         resources {
             excludes += setOf(
-                "META-INF/**",
+                // 注意:不能排除 META-INF/**,现代 API 的 META-INF/xposed/* 在其中
                 "**.kotlin_module",
                 "kotlin/**",
                 "kotlin-tooling-metadata.json"
@@ -49,6 +49,6 @@ android {
 }
 
 dependencies {
-    // 编译期依赖:Xposed API(不打包进 APK)。UI 全用框架控件,无其它依赖。
-    compileOnly(libs.xposed)
+    // 编译期依赖:libxposed API 102(不打包进 APK)。UI 全用框架控件,无其它依赖。
+    compileOnly(libs.libxposed.api)
 }

@@ -15,24 +15,15 @@
         android:allowBackup="false"
         android:hasCode="true"
         android:label="@string/app_name"
+        android:description="@string/module_description"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.Material.Light.NoActionBar">
 
-        <!-- ===== LSPosed 模块声明 ===== -->
-        <meta-data
-            android:name="xposedmodule"
-            android:value="true" />
-        <meta-data
-            android:name="xposeddescription"
-            android:value="@string/module_description" />
-        <meta-data
-            android:name="xposedminversion"
-            android:value="93" />
-        <!-- Hook 作用域:仅酷狗音乐。LSPosed 认 string-array 资源格式;
-             旧 @xml/<xposedscope> 写法框架解析不到,作用域列表会放开全部应用。 -->
-        <meta-data
-            android:name="xposedscope"
-            android:resource="@array/xposed_scope" />
+        <!-- ===== LSPosed 模块声明(现代 libxposed API 102)=====
+             入口/作用域/属性在 APK 内 META-INF/xposed/(java_init.list /
+             scope.list / module.prop,staticScope=true 锁死仅酷狗音乐),
+             Manifest 不再写 legacy xposed* meta-data;
+             模块名用 android:label,描述用 android:description。 -->
 
         <!-- 设置页:桌面图标 + LSPosed 模块页均可进入 -->
         <activity

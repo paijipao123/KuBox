@@ -26,6 +26,16 @@ import android.widget.TextView
  * 同款,HookUtil 不爬框架类);扫描带节点/深度预算与最小间隔,
  * 已藏且仍在树内时只做 enforceHidden 零扫描。开关关:启动时零 hook;
  * 运行中关掉则下一次触发恢复显示。fail-soft:定位不到安静放弃。
+ *
+ * v0.2.6 真机反馈修复(v0.2.5 顶栏仍在):日志显示隐藏动作在进
+ * 首页约 50 秒后、切 tab 时才触发(焦点变化启动时没等到),且只
+ * 藏了上收后的单个容器 TingMainSwipeTabScrollContainer。本版:
+ * 1. 新增 setMainBottomBarRoot 早期触发点(与 GlassDock 同款,
+ *    进首页约 1 秒即触发),触发后 0.5/1.5/3s 有界重试;
+ * 2. 候选本体(KGTingMainSwipeTabView 等)+ 上收容器 + 顶部区域
+ *    内其它同类可见容器一并藏,不赌单层;
+ * 3. 隐藏后 0.6/2s 校验复扫:仍有可见候选就补藏,日志记录
+ *    隐藏前后 visibility/bounds,确认藏对层。
  */
 object TopTabHook {
 
@@ -55,9 +65,15 @@ object TopTabHook {
     private const val TOP_ZONE_RATIO = 0.28f
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    @Volatile private var hiddenBar: View? = null
+    /** 已隐藏的顶栏相关 view(候选本体+上收容器+同类容器),逐一 enforce。 */
+    private val hiddenBars = mutableListOf<View>()
+    /** 内容补位调整过的 view 及原 topMargin,restore 还原。 */
+    private val adjustedContent = mutableListOf<Pair<View, Int>>()
+    @Volatile private var collapseChecked = false
     @Volatile private var lastScanMs = 0L
     @Volatile private var pendingPosted = false
+    @Volatile private var retryScheduled = false
+    @Volatile private var verifyRounds = 0
     @Volatile private var loggedFound = false
     @Volatile private var dumpedTopOnce = false
 
@@ -69,15 +85,24 @@ object TopTabHook {
             return
         }
         var n = 0
+        // 早期触发点(v0.2.6):与 GlassDock 同款,进首页约 1 秒即触发;
+        // v0.2.5 只等焦点变化/切 tab,真机上等了约 50 秒才藏
+        n += HookUtil.hook(cl, CLS_ADDITIONAL, "setMainBottomBarRoot", 1, after = { param ->
+            val root = param.thisObject as? View ?: return@hook
+            schedule(root)
+            scheduleRetries(root)
+        })
         n += HookUtil.hook(cl, CLS_ADDITIONAL, "onWindowFocusChanged", 1, after = { param ->
             val hasFocus = param.args.getOrNull(0) as? Boolean ?: return@hook
             if (!hasFocus) return@hook
             val root = param.thisObject as? View ?: return@hook
             schedule(root)
+            scheduleRetries(root)
         })
         n += HookUtil.hook(cl, CLS_MAIN_FRAGMENT, "onMainTabChanged", 1, after = {
             val root = attachedDecor ?: return@hook
             schedule(root)
+            scheduleRetries(root)
         })
         KuLog.i(TAG, "TopTabHook 安装完成,hook 点 $n")
     }
@@ -96,7 +121,23 @@ object TopTabHook {
         }
     }
 
-    private fun onTrigger(from: View) {
+    /**
+     * 早期有界重试(v0.2.6):进首页时顶栏可能还没 layout 好
+     * (高度为 0 被候选校验过滤),0.5/1.5/3s 各补扫一次;
+     * 已藏成功后重试退化为 enforce+校验,不再全扫。只排一轮。
+     */
+    private fun scheduleRetries(from: View) {
+        synchronized(this) {
+            if (retryScheduled) return
+            retryScheduled = true
+        }
+        for (delay in longArrayOf(500, 1_500, 3_000)) {
+            mainHandler.postDelayed({ onTrigger(from, bypassInterval = true) }, delay)
+        }
+        mainHandler.postDelayed({ synchronized(this) { retryScheduled = false } }, 3_500)
+    }
+
+    private fun onTrigger(from: View, bypassInterval: Boolean = false) {
         try {
             val decor = from.rootView ?: from
             attachedDecor = decor
@@ -104,29 +145,169 @@ object TopTabHook {
                 restore()
                 return
             }
-            val bar = hiddenBar
-            if (bar != null && isInTree(bar, decor)) {
-                // 已藏且还在树内:只压回 GONE,零扫描
-                enforceHidden(bar)
+            if (hiddenBars.isNotEmpty() && hiddenBars.any { isInTree(it, decor) }) {
+                // 已藏且还在树内:只压回 GONE,零扫描(校验复扫另行有界触发)
+                hiddenBars.forEach { enforceHidden(it) }
                 return
             }
             val now = System.currentTimeMillis()
-            if (now - lastScanMs < MIN_SCAN_INTERVAL_MS) return
+            if (!bypassInterval && now - lastScanMs < MIN_SCAN_INTERVAL_MS) return
             lastScanMs = now
-            val found = locateTopBar(decor) ?: return
-            hiddenBar = found
-            enforceHidden(found)
-            if (!loggedFound) {
-                loggedFound = true
-                KuLog.i(
-                    TAG,
-                    "已隐藏顶部 tab 栏: ${found.javaClass.name} h=${found.height}px"
-                )
-            }
+            val found = locateTopBars(decor)
+            if (found.isEmpty()) return
+            hideBars(found, decor)
             KuLog.count("$TAG.hidden")
+            scheduleVerify(decor)
         } catch (t: Throwable) {
             KuLog.e(TAG, "顶部栏隐藏异常(保持现状)", t)
         }
+    }
+
+    /** 隐藏一组顶栏 view 并记录隐藏前后 visibility/bounds,确认藏对层。 */
+    private fun hideBars(bars: List<View>, decor: View) {
+        val loc = IntArray(2)
+        for (bar in bars) {
+            if (hiddenBars.contains(bar)) {
+                enforceHidden(bar)
+                continue
+            }
+            bar.getLocationInWindow(loc)
+            KuLog.i(
+                TAG,
+                "隐藏顶部栏 ${bar.javaClass.name} vis=${bar.visibility} " +
+                    "x=${loc[0]} y=${loc[1]} w=${bar.width} h=${bar.height}"
+            )
+            hiddenBars.add(bar)
+            enforceHidden(bar)
+        }
+        if (!loggedFound) {
+            loggedFound = true
+            KuLog.i(TAG, "已隐藏顶部 tab 栏 ${hiddenBars.size} 个 view")
+        }
+        // 隐藏后校验:等 layout 落定看目标是否真不可见
+        mainHandler.postDelayed({
+            for (bar in hiddenBars) {
+                bar.getLocationInWindow(loc)
+                KuLog.d(
+                    TAG,
+                    "顶栏校验 ${bar.javaClass.simpleName} vis=${bar.visibility} " +
+                        "shown=${bar.isShown} y=${loc[1]} h=${bar.height}"
+                )
+            }
+            collapseContentUp(decor)
+        }, 300)
+    }
+
+    /**
+     * 顶栏补位(v0.2.6 用户要求):隐藏后下方界面整体上移补空位,
+     * 搜索框贴状态栏下方,不留空白带。GONE 在流式布局里自动
+     * 塌陷;若父容器固定高度/绝对定位导致内容没上移,找搜索框
+     * 所在的大内容容器,负 topMargin 上移约顶栏高。有界幂等:
+     * 只调整一次、位移封顶顶栏高、原值存档 restore 还原。
+     * 判定:搜索提示文案的窗口 y 仍大于顶栏高+状态栏量级,
+     * 说明中间留了空白带。
+     */
+    private fun collapseContentUp(decor: View) {
+        if (collapseChecked || hiddenBars.isEmpty()) return
+        try {
+            val barH = hiddenBars.maxOfOrNull { it.height }?.takeIf { it > 0 }
+                ?: return
+            val hint = findSearchHintView(decor) ?: run {
+                collapseChecked = true
+                return
+            }
+            val loc = IntArray(2)
+            hint.getLocationInWindow(loc)
+            val ctx = decor.context
+            // 搜索框正常应贴状态栏下方:y 约状态栏高+小间距。
+            // 若 y 还大于顶栏高+64dp,说明顶栏空位没补上
+            val threshold = barH + dp(ctx, 64)
+            if (loc[1] <= threshold) {
+                KuLog.d(TAG, "顶栏补位:内容已上移(搜索框 y=${loc[1]}),无需调整")
+                collapseChecked = true
+                return
+            }
+            // 找搜索框上方的大内容容器:向上爬到高度超半屏的祖先,
+            // 对它负 margin,搜索框与下方内容整体上移
+            var content: View = hint
+            var p = hint.parent as? View
+            while (p != null && p !== decor) {
+                if (p.height > decor.height / 2) {
+                    content = p
+                    break
+                }
+                content = p
+                p = p.parent as? View
+            }
+            val lp = content.layoutParams as? android.view.ViewGroup.MarginLayoutParams
+            if (lp == null || adjustedContent.any { it.first === content }) {
+                collapseChecked = true
+                return
+            }
+            val shift = minOf(barH, loc[1] - dp(ctx, 48))
+            if (shift <= 0) {
+                collapseChecked = true
+                return
+            }
+            adjustedContent.add(content to lp.topMargin)
+            lp.topMargin -= shift
+            content.layoutParams = lp
+            collapseChecked = true
+            KuLog.i(
+                TAG,
+                "顶栏补位:内容容器 ${content.javaClass.simpleName} " +
+                    "上移 ${shift}px(搜索框原 y=${loc[1]})"
+            )
+        } catch (t: Throwable) {
+            KuLog.e(TAG, "顶栏补位异常(保持现状)", t)
+            collapseChecked = true
+        }
+    }
+
+    /** 有界找搜索提示文案 view(「猜你想搜」),补位判定锚点。 */
+    private fun findSearchHintView(decor: View): View? {
+        var budget = MAX_SCAN_NODES
+        val queue = ArrayDeque<Pair<View, Int>>()
+        queue.add(decor to 0)
+        while (queue.isNotEmpty()) {
+            if (budget-- <= 0) break
+            val (v, depth) = queue.removeFirst()
+            if (depth > MAX_SCAN_DEPTH) continue
+            if (v is TextView && v.text?.toString()?.contains("猜你想搜") == true) {
+                return v
+            }
+            if (v is android.view.ViewGroup && v.visibility == View.VISIBLE) {
+                for (i in 0 until v.childCount) queue.add(v.getChildAt(i) to depth + 1)
+            }
+        }
+        return null
+    }
+
+    /**
+     * 隐藏后校验复扫(有界 2 轮:0.6s/2s):若顶部区域仍有可见的
+     * 同类候选容器(藏错层/宿主又加了一层),补藏之;没有则结束。
+     */
+    private fun scheduleVerify(decor: View) {
+        if (verifyRounds >= 2) return
+        verifyRounds++
+        val delay = if (verifyRounds == 1) 600L else 2_000L
+        mainHandler.postDelayed({
+            try {
+                if (!Prefs.get(Prefs.KEY_HIDE_TOP_TAB)) return@postDelayed
+                hiddenBars.forEach { enforceHidden(it) }
+                val extra = locateTopBars(decor)
+                    .filter { !hiddenBars.contains(it) && it.isShown }
+                if (extra.isNotEmpty()) {
+                    KuLog.i(TAG, "顶栏校验发现残留可见容器 ${extra.size} 个,补藏")
+                    hideBars(extra, decor)
+                } else {
+                    KuLog.d(TAG, "顶栏校验通过,无残留可见容器")
+                }
+                scheduleVerify(decor)
+            } catch (t: Throwable) {
+                KuLog.e(TAG, "顶栏校验异常(保持现状)", t)
+            }
+        }, delay)
     }
 
     private fun enforceHidden(bar: View) {
@@ -135,15 +316,26 @@ object TopTabHook {
     }
 
     private fun restore() {
-        val bar = hiddenBar ?: return
+        if (hiddenBars.isEmpty()) return
         try {
-            bar.visibility = View.VISIBLE
-            bar.alpha = 1f
+            hiddenBars.forEach {
+                it.visibility = View.VISIBLE
+                it.alpha = 1f
+            }
+            adjustedContent.forEach { (v, origTop) ->
+                (v.layoutParams as? android.view.ViewGroup.MarginLayoutParams)?.let { lp ->
+                    lp.topMargin = origTop
+                    v.layoutParams = lp
+                }
+            }
             KuLog.i(TAG, "顶部 tab 栏已恢复显示(开关关闭)")
         } catch (t: Throwable) {
             KuLog.e(TAG, "恢复顶部栏异常", t)
         }
-        hiddenBar = null
+        hiddenBars.clear()
+        adjustedContent.clear()
+        collapseChecked = false
+        verifyRounds = 0
     }
 
     private fun isInTree(v: View, root: View): Boolean {
@@ -168,7 +360,7 @@ object TopTabHook {
      * 上收(父高不超上限、不含搜索框)。仍失败且 DEBUG 开时
      * dump 顶部区域 view 树一次供下轮定位。
      */
-    private fun locateTopBar(decor: View): View? {
+    private fun locateTopBars(decor: View): List<View> {
         val ctx = decor.context
         val maxBarH = dp(ctx, MAX_BAR_HEIGHT_DP)
         val minBarH = dp(ctx, 20)
@@ -232,10 +424,10 @@ object TopTabHook {
             } else {
                 KuLog.d(TAG, "顶部栏定位失败 类名候选=0 文案命中=$labels,本次不隐藏")
                 dumpTopZoneOnce(decor, topZone)
-                return null
+                return emptyList()
             }
         }
-        var t = target ?: return null
+        var t = target ?: return emptyList()
         // 有限上收:父容器高度仍在栏高量级才收,防误伤搜索框/内容
         val slack = dp(ctx, CLIMB_SLACK_DP)
         while (true) {
@@ -248,9 +440,15 @@ object TopTabHook {
         }
         if (t === decor || t.height > maxBarH) {
             KuLog.d(TAG, "顶部栏候选高度异常 h=${t.height},放弃隐藏")
-            return null
+            return emptyList()
         }
-        return t
+        // v0.2.6:不赌单层——上收容器 + 候选本体 + 顶部区域内
+        // 其它同类可见容器一并藏(真机藏的对象大概率对,问题在
+        // 触发太晚;多藏同类层防残留,高度/区域校验已把关)
+        val out = mutableListOf<View>()
+        out.add(t)
+        for (c in candidates) if (!out.contains(c)) out.add(c)
+        return out
     }
 
     /**

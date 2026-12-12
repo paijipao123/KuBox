@@ -2,7 +2,11 @@ package simple.hook.kubox.core
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapShader
 import android.graphics.Canvas
+import android.graphics.Matrix
+import android.graphics.RuntimeShader
+import android.os.Build
 import android.graphics.Color
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
@@ -14,7 +18,6 @@ import android.graphics.Outline
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
-import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
 import android.text.TextUtils
@@ -95,6 +98,19 @@ import java.util.concurrent.atomic.AtomicInteger
  *    (真机截图「Wait」只剩「it」即滚动中途),省略号截断保
  *    开头完整。边距只动横向,不改高度/量测,无反馈环;
  *    restore 逐一还原边距/圆角/文字状态。
+ *
+ * v0.2.6 真机反馈修复(用户「这也不是真液态玻璃啊」+歌名仍被遮):
+ * 1. AGSL RuntimeShader 液态玻璃(API 33+,他 Android 17):以
+ *    背景采样 bitmap 为输入,shader 做边缘透镜折射位移(越靠
+ *    边缘采样坐标越向内弯折)+ RGB 色散错位 + 顶部镜面高光 +
+ *    边缘亮描边 + 饱和提升;编译/运行失败降级回 v0.2.5 的
+ *    LiquidGlassDrawable 渐变配方。选中药丸共用同一采样,
+ *    同样 shader 玻璃化。采样周期/自适应停用不变,有界。
+ * 2. 播放条歌名仍被专辑图盖住开头:关跑马灯没解决根因,本版
+ *    量专辑图右缘,把歌名/歌手 TextView 左边距推到专辑图右侧
+ *    完整显示;KG12PlayingBarAvatarAnimView 唱片动画与专辑图
+ *    错位露出橙色半圆并遮歌名,一并把其中心对齐专辑图中心
+ *    (translation 位移,原值存档 restore 还原)。
  */
 object GlassDock {
 
@@ -190,11 +206,24 @@ object GlassDock {
 
     /** 液态玻璃背景 drawable(胶囊 background),采样结果喂给它。 */
     @Volatile private var glassDrawable: LiquidGlassDrawable? = null
+    /** 选中药丸玻璃 drawable(v0.2.6),与胶囊共用同一份背景采样。 */
+    @Volatile private var pillDrawable: LiquidGlassDrawable? = null
+    /** 最近一次背景采样(GlassDock 持有所有权,换新时回收旧的)。 */
+    @Volatile private var lastBackdrop: Bitmap? = null
+    /** 歌名 TextView 原左边距/左内边距,推开遮挡后 restore 还原。 */
+    private val savedTitleMargins = mutableListOf<Triple<TextView, Int, Int>>()
+    /** 已做歌名避让的播放条实例(量不到时下次 reposition 再试)。 */
+    @Volatile private var titleFixedFor: View? = null
+    /** 唱片动画 view 原 translation,对齐专辑图后 restore 还原。 */
+    @Volatile private var avatarAnimView: View? = null
+    private var avatarOrigTranslation: FloatArray? = null
     /** 周期采样是否停用(采样太慢时自适应关掉,只留刷新时采样)。 */
     @Volatile private var periodicCaptureOff = false
     @Volatile private var slowCaptureCount = 0
     @Volatile private var captureScheduled = false
 
+    /** 当前是否主 tab 页(v0.2.6):二级页藏胶囊、播放条贴底。 */
+    @Volatile private var mainPageVisible = true
     private val attempts = AtomicInteger(0)
     private val gaveUp = AtomicBoolean(false)
     private val warnedOnce = AtomicBoolean(false)
@@ -231,7 +260,46 @@ object GlassDock {
                 attachedRoot?.let { refreshMounted(it) }
             }
         })
+        // 主 tab 页显隐(v0.2.6 用户要求:二级页不要胶囊):
+        // XTingMainFragment 自行声明 onFragmentPause/Resume,
+        // 进二级页 pause、回主 tab resume,信号干净有界
+        n += HookUtil.hook(cl, CLS_MAIN_FRAGMENT, "onFragmentPause", 0, after = {
+            mainHandler.post { setMainPageVisible(false, "onFragmentPause") }
+        })
+        n += HookUtil.hook(cl, CLS_MAIN_FRAGMENT, "onFragmentResume", 0, after = {
+            mainHandler.post { setMainPageVisible(true, "onFragmentResume") }
+        })
         KuLog.i(TAG, "GlassDock 安装完成,hook 点 $n")
+    }
+
+    /**
+     * 主 tab 页/二级页切换:二级页隐藏胶囊、播放条 translationY
+     * 归零贴底;回主 tab 恢复胶囊+播放条上移。防抖:状态没变
+     * 零操作;日志记录显隐原因。
+     */
+    private fun setMainPageVisible(visible: Boolean, reason: String) {
+        if (mainPageVisible == visible && capsule != null) return
+        mainPageVisible = visible
+        val cap = capsule ?: return
+        cap.visibility = if (visible) View.VISIBLE else View.GONE
+        // 歌词浮动层只在主 tab 页避让胶囊,二级页放行
+        hiddenViews.filter {
+            it.javaClass.name.contains("PlayerLyricFloatingButtonLayout") ||
+                it.javaClass.name.contains("IPlayerLyricFloatMenuView")
+        }.forEach {
+            it.visibility = if (visible) View.GONE else View.VISIBLE
+            it.alpha = if (visible) 0f else 1f
+        }
+        val root = attachedRoot
+        if (root != null) {
+            reposition(root)
+            if (visible) captureBackdrop(root)
+        }
+        KuLog.i(
+            TAG,
+            if (visible) "回主 tab 页,胶囊显示($reason)"
+            else "进二级页,胶囊隐藏、播放条贴底($reason)"
+        )
     }
 
     /** 合并连发触发:同一时刻最多排一个挂载任务。 */
@@ -376,6 +444,17 @@ object GlassDock {
             if (name.endsWith(".BottomTabView") || name.endsWith(".BottomMainTabLayout")) {
                 hideView(v)
             }
+            // 酷狗歌词浮动层(v0.2.6 真机粉色浮条与胶囊重叠):
+            // 胶囊挂载期间隐藏避让,restore 时随 hiddenViews 还原
+            if (mainPageVisible &&
+                (name.contains("PlayerLyricFloatingButtonLayout") ||
+                    name.contains("IPlayerLyricFloatMenuView"))
+            ) {
+                if (v.visibility == View.VISIBLE) {
+                    KuLog.i(TAG, "隐藏歌词浮动层避让胶囊: ${v.javaClass.simpleName}")
+                }
+                hideView(v)
+            }
             if (v is ViewGroup) for (i in 0 until v.childCount) walk(v.getChildAt(i), depth + 1)
         }
         walk(root, 0)
@@ -411,6 +490,11 @@ object GlassDock {
      */
     private fun enforceHidden() {
         for (v in hiddenViews) {
+            // 歌词浮动层二级页放行,只在主 tab 页避让胶囊
+            if (!mainPageVisible &&
+                (v.javaClass.name.contains("PlayerLyricFloatingButtonLayout") ||
+                    v.javaClass.name.contains("IPlayerLyricFloatMenuView"))
+            ) continue
             if (v.visibility != View.GONE) v.visibility = View.GONE
             if (v.alpha != 0f) v.alpha = 0f
         }
@@ -645,7 +729,11 @@ object GlassDock {
             cap.layoutParams = lp
             KuLog.d(TAG, "胶囊锚点 bottomMargin=${margin}px(贴底)")
         }
-        val shift = -dp(root.context, PLAYER_SHIFT_DP).toFloat()
+        // 二级页:胶囊藏、播放条不偏移贴底(v0.2.6)
+        val wantVis = if (mainPageVisible) View.VISIBLE else View.GONE
+        if (cap.visibility != wantVis) cap.visibility = wantVis
+        val shift = if (mainPageVisible) -dp(root.context, PLAYER_SHIFT_DP).toFloat()
+        else 0f
         playerView?.let { if (it.translationY != shift) it.translationY = shift }
         bgView?.let { if (it.translationY != shift) it.translationY = shift }
         // 背景层压回固定目标高度(幂等,无变化零操作)
@@ -682,7 +770,129 @@ object GlassDock {
             styledBg = bg
             bgOrigMargins = marginsOf(bg)
             applyFloatingShape(bg)
+            // 灰条防御(v0.2.6):背景层不投影、子 view 不溢出裁剪,
+            // 边距与播放条一致,避免左边缘露灰色占位/阴影条
+            bg.elevation = 0f
+            if (bg is ViewGroup) {
+                bg.clipChildren = true
+                bg.clipToPadding = true
+            }
         }
+        // 歌名避让+唱片动画对齐:量不到(未 layout)时下次再试,
+        // 成功后 titleFixedFor 定住,不重复扫描
+        if (player != null && titleFixedFor !== player) {
+            if (fixTitleOverlap(player)) titleFixedFor = player
+        }
+    }
+
+    /**
+     * 歌名避让专辑图 + 唱片动画对齐(v0.2.6):真机关跑马灯后
+     * 歌名开头仍被专辑图盖住(「Wait」只剩后半),且
+     * KG12PlayingBarAvatarAnimView 唱片动画与专辑图错位露出
+     * 橙色半圆遮歌名。做法:有界扫描播放条子树,找专辑图
+     * (左侧方形 ImageView 类)右缘,把左缘在其左侧的歌名/歌手
+     * TextView 左边距推到专辑图右侧+8dp;唱片动画中心用
+     * translation 对齐专辑图中心,只露合理边缘。原值存档还原。
+     * 返回 false 表示还没量到尺寸,调用方下次 reposition 再试。
+     */
+    private fun fixTitleOverlap(player: View): Boolean {
+        if (player.width <= 0 || player.height <= 0) return false
+        val ctx = player.context
+        val playerLoc = IntArray(2)
+        player.getLocationInWindow(playerLoc)
+        var cover: View? = null
+        var coverRight = 0
+        var avatarAnim: View? = null
+        val texts = mutableListOf<TextView>()
+        var budget = 160
+        fun walk(v: View, depth: Int) {
+            if (budget-- <= 0 || depth > 7) return
+            if (v !== player && v.visibility == View.VISIBLE) {
+                val name = v.javaClass.name
+                val loc = IntArray(2)
+                v.getLocationInWindow(loc)
+                val relLeft = loc[0] - playerLoc[0]
+                if (name.contains("PlayingBarAvatarAnimView")) {
+                    avatarAnim = v
+                } else if (v is android.widget.ImageView &&
+                    v.width in dp(ctx, 28)..dp(ctx, 96) &&
+                    v.height in dp(ctx, 28)..dp(ctx, 96) &&
+                    relLeft in -dp(ctx, 8)..dp(ctx, 40)
+                ) {
+                    val right = relLeft + v.width
+                    if (right > coverRight) {
+                        coverRight = right
+                        cover = v
+                    }
+                }
+                if (v is TextView && !v.text.isNullOrBlank() && v.width > 0) {
+                    texts.add(v)
+                }
+            }
+            if (v is ViewGroup) {
+                for (i in 0 until v.childCount) walk(v.getChildAt(i), depth + 1)
+            }
+        }
+        walk(player, 0)
+        val coverView = cover ?: return false
+        if (coverRight <= 0) return false
+        // 唱片动画中心对齐专辑图中心(位移有界,防量错飞走)
+        avatarAnim?.let { anim ->
+            if (anim.width > 0 && anim.height > 0) {
+                val aLoc = IntArray(2)
+                val cLoc = IntArray(2)
+                anim.getLocationInWindow(aLoc)
+                coverView.getLocationInWindow(cLoc)
+                val dx = (cLoc[0] + coverView.width / 2) - (aLoc[0] + anim.width / 2)
+                val dy = (cLoc[1] + coverView.height / 2) - (aLoc[1] + anim.height / 2)
+                val cap = dp(ctx, 64)
+                if (kotlin.math.abs(dx) in 1..cap || kotlin.math.abs(dy) in 1..cap) {
+                    if (avatarAnimView !== anim) {
+                        avatarAnimView = anim
+                        avatarOrigTranslation =
+                            floatArrayOf(anim.translationX, anim.translationY)
+                    }
+                    anim.translationX += dx.coerceIn(-cap, cap)
+                    anim.translationY += dy.coerceIn(-cap, cap)
+                    KuLog.d(TAG, "唱片动画对齐专辑图 dx=${dx}px dy=${dy}px")
+                }
+            }
+        }
+        // 歌名/歌手:左缘被专辑图盖住的 TextView 推到其右侧
+        val targetLeft = coverRight + dp(ctx, 10)
+        var moved = 0
+        for (tv in texts) {
+            val loc = IntArray(2)
+            tv.getLocationInWindow(loc)
+            val relLeft = loc[0] - playerLoc[0]
+            // 只处理左侧歌名区:左缘在专辑图右缘左侧、且不是右侧按钮文案
+            if (relLeft >= targetLeft) continue
+            if (relLeft > dp(ctx, 120)) continue
+            val delta = (targetLeft - relLeft).coerceAtMost(dp(ctx, 96))
+            if (delta <= 0) continue
+            val lp = tv.layoutParams as? ViewGroup.MarginLayoutParams
+            if (lp != null) {
+                if (savedTitleMargins.none { it.first === tv }) {
+                    savedTitleMargins.add(Triple(tv, lp.leftMargin, tv.paddingLeft))
+                }
+                lp.leftMargin += delta
+                tv.layoutParams = lp
+                moved++
+            } else {
+                if (savedTitleMargins.none { it.first === tv }) {
+                    savedTitleMargins.add(Triple(tv, -1, tv.paddingLeft))
+                }
+                tv.setPadding(
+                    tv.paddingLeft + delta, tv.paddingTop,
+                    tv.paddingRight, tv.paddingBottom
+                )
+                moved++
+            }
+        }
+        if (moved > 0) {
+            KuLog.i(TAG, "播放条歌名避让专辑图:推开 $moved 处,专辑图右缘=${coverRight}px")
+        }
+        return true
     }
 
     private fun marginsOf(v: View): IntArray? {
@@ -746,6 +956,23 @@ object GlassDock {
                 tv.ellipsize = ellipsize
                 tv.isSelected = selected
             }
+            savedTitleMargins.forEach { (tv, origMargin, origPadding) ->
+                if (origMargin >= 0) {
+                    (tv.layoutParams as? ViewGroup.MarginLayoutParams)?.let { lp ->
+                        lp.leftMargin = origMargin
+                        tv.layoutParams = lp
+                    }
+                }
+                tv.setPadding(
+                    origPadding, tv.paddingTop, tv.paddingRight, tv.paddingBottom
+                )
+            }
+            avatarAnimView?.let { anim ->
+                avatarOrigTranslation?.let {
+                    anim.translationX = it[0]
+                    anim.translationY = it[1]
+                }
+            }
         } catch (t: Throwable) {
             KuLog.e(TAG, "还原播放条样式异常", t)
         }
@@ -754,6 +981,10 @@ object GlassDock {
         playerOrigMargins = null
         bgOrigMargins = null
         savedTextStates.clear()
+        savedTitleMargins.clear()
+        titleFixedFor = null
+        avatarAnimView = null
+        avatarOrigTranslation = null
     }
 
     private fun restoreMargins(v: View, orig: IntArray?) {
@@ -815,7 +1046,18 @@ object GlassDock {
             } finally {
                 cap.visibility = prevVisibility
             }
-            glass.setBackdrop(bmp)
+            val old = lastBackdrop
+            lastBackdrop = bmp
+            glass.setBackdrop(bmp, 0, 0)
+            // 选中药丸共用采样:偏移为药丸在胶囊内的位置
+            pillDrawable?.let { pill ->
+                val tv = capsule?.let { c ->
+                    if (selectedCapsulePos in 0 until c.childCount)
+                        c.getChildAt(selectedCapsulePos) else null
+                }
+                pill.setBackdrop(bmp, tv?.left ?: 0, tv?.top ?: 0)
+            }
+            if (old != null && old !== bmp && !old.isRecycled) old.recycle()
         } catch (t: Throwable) {
             KuLog.d(TAG, "玻璃背景采样失败,降级渐变玻璃: ${t.javaClass.simpleName}")
             return
@@ -994,6 +1236,14 @@ object GlassDock {
             // 液态玻璃自绘:背景采样模糊+透光+镜面高光+边缘亮边
             background = glass
             elevation = dp(ctx, 14).toFloat()
+            // 圆角 outline 让投影贴合胶囊形状,白底上轮廓清晰
+            outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setRoundRect(
+                        0, 0, view.width, view.height, view.height / 2f
+                    )
+                }
+            }
         }
         return cap
     }
@@ -1010,6 +1260,9 @@ object GlassDock {
     class LiquidGlassDrawable(private val density: Float) : Drawable() {
 
         @Volatile private var backdrop: Bitmap? = null
+        /** 本 drawable 在采样区域(胶囊)内的偏移(px),药丸用。 */
+        @Volatile private var backdropOffsetX = 0
+        @Volatile private var backdropOffsetY = 0
         private val path = Path()
         private val rect = RectF()
         private val clipPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -1025,12 +1278,100 @@ object GlassDock {
         private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             style = Paint.Style.STROKE
         }
+        private val shaderPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        /**
+         * AGSL 液态玻璃 shader(v0.2.6,API 33+):边缘透镜折射 +
+         * 色散 + 镜面高光 + 边缘亮边。编译失败置 null 降级渐变配方。
+         * backdrop 输入为采样 bitmap 的 BitmapShader,坐标经
+         * localMatrix 映射回采样图;uniform size/origin 为本
+         * drawable 在画布上的尺寸与原点,offset 为在采样区内偏移。
+         */
+        private var runtimeShader: RuntimeShader? = null
+        private var shaderFailed = false
 
-        fun setBackdrop(bmp: Bitmap) {
-            val old = backdrop
+        /** 背景亮度 0..1(v0.2.6 白底对比度):亮时 shader 减白增暗边。 */
+        @Volatile private var brightFactor = 0.5f
+
+        fun setBackdrop(bmp: Bitmap, offsetX: Int, offsetY: Int) {
             backdrop = bmp
-            if (old != null && old !== bmp && !old.isRecycled) old.recycle()
+            backdropOffsetX = offsetX
+            backdropOffsetY = offsetY
+            // 采样图很小(1/8),算平均亮度供自适应 tint,开销有界
+            try {
+                var sum = 0L
+                var count = 0
+                var y = 0
+                while (y < bmp.height) {
+                    var x = 0
+                    while (x < bmp.width) {
+                        val px = bmp.getPixel(x, y)
+                        sum += (Color.red(px) * 299 + Color.green(px) * 587 +
+                            Color.blue(px) * 114) / 1000
+                        count++
+                        x += 2
+                    }
+                    y += 2
+                }
+                if (count > 0) brightFactor = (sum / count).toFloat() / 255f
+            } catch (t: Throwable) {
+                // 亮度算不出就保持上次值,不影响绘制
+            }
             invalidateSelf()
+        }
+
+        private fun obtainShader(): RuntimeShader? {
+            if (shaderFailed || Build.VERSION.SDK_INT < 33) return null
+            runtimeShader?.let { return it }
+            return try {
+                RuntimeShader(AGSL_LIQUID_GLASS).also { runtimeShader = it }
+            } catch (t: Throwable) {
+                shaderFailed = true
+                KuLog.w(TAG, "AGSL 液态玻璃编译失败,降级渐变玻璃: ${t.message}")
+                null
+            }
+        }
+
+        /**
+         * shader 绘制:成功返回 true。采样坐标在 shader 内按
+         * 圆角矩形 SDF 做边缘弯折,RGB 三通道沿径向错位色散。
+         */
+        private fun drawWithShader(canvas: Canvas, radius: Float): Boolean {
+            val bmp = backdrop ?: return false
+            if (bmp.isRecycled) return false
+            val shader = obtainShader() ?: return false
+            return try {
+                // 采样图覆盖胶囊区域:画布坐标 -> 采样图坐标
+                // 胶囊本体 offset=0;药丸 offset 为其在胶囊内位置,
+                // bounds 原点为药丸自身左上,故映射含 offset
+                val capW = bmp.width * CAPTURE_DOWNSCALE
+                val capH = bmp.height * CAPTURE_DOWNSCALE
+                val sx = bmp.width.toFloat() / capW
+                val sy = bmp.height.toFloat() / capH
+                val matrix = Matrix().apply {
+                    setScale(sx, sy)
+                    postTranslate(
+                        (backdropOffsetX - rect.left) * sx,
+                        (backdropOffsetY - rect.top) * sy
+                    )
+                }
+                val bitmapShader = BitmapShader(
+                    bmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP
+                ).apply { setLocalMatrix(matrix) }
+                shader.setInputShader("backdrop", bitmapShader)
+                shader.setFloatUniform("size", rect.width(), rect.height())
+                shader.setFloatUniform("origin", rect.left, rect.top)
+                shader.setFloatUniform("radius", radius)
+                shader.setFloatUniform("bendPx", density * 16f)
+                shader.setFloatUniform("caPx", density * 1.6f)
+                shader.setFloatUniform("bright", brightFactor)
+                shaderPaint.shader = shader
+                canvas.drawPath(path, shaderPaint)
+                true
+            } catch (t: Throwable) {
+                shaderFailed = true
+                KuLog.w(TAG, "AGSL 液态玻璃绘制失败,降级渐变玻璃: ${t.javaClass.simpleName}")
+                false
+            }
         }
 
         override fun draw(canvas: Canvas) {
@@ -1047,6 +1388,12 @@ object GlassDock {
 
             canvas.save()
             canvas.clipPath(path)
+            if (drawWithShader(canvas, radius)) {
+                canvas.restore()
+                drawEdgeStroke(canvas, radius)
+                return
+            }
+            // 降级配方(v0.2.5):采样背景放大+透光渐变+高光+内阴影
             // 底层:采样背景(略放大 1.15 倍模拟边缘折射位移)
             val bmp = backdrop
             if (bmp != null && !bmp.isRecycled) {
@@ -1087,8 +1434,17 @@ object GlassDock {
             )
             canvas.drawRect(rect, shadowPaint)
             canvas.restore()
+            drawEdgeStroke(canvas, radius)
+        }
 
-            // 边缘亮描边(折射边)+ 内侧细高光
+        /** 边缘描边:深色外圈(白底对比度)+ 亮描边 + 内侧细高光。 */
+        private fun drawEdgeStroke(canvas: Canvas, radius: Float) {
+            strokePaint.strokeWidth = density * 1.4f
+            strokePaint.shader = null
+            strokePaint.color = Color.argb(
+                (40 + 70 * brightFactor).toInt(), 20, 24, 36
+            )
+            canvas.drawRoundRect(rect, radius, radius, strokePaint)
             strokePaint.strokeWidth = density * 1.1f
             strokePaint.shader = LinearGradient(
                 rect.left, rect.top, rect.left, rect.bottom,
@@ -1117,6 +1473,60 @@ object GlassDock {
 
         @Deprecated("Deprecated in Java")
         override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
+
+        companion object {
+            /**
+             * AGSL 液态玻璃:圆角矩形 SDF 算边缘距离,越靠边缘
+             * 采样坐标越向中心弯折(透镜折射/放大感),RGB 沿
+             * 径向错位出色散,叠饱和提升、透光、顶部镜面高光、
+             * 边缘 rim 亮边与底部内阴影。
+             */
+            private const val AGSL_LIQUID_GLASS = """
+                uniform shader backdrop;
+                uniform float2 size;
+                uniform float2 origin;
+                uniform float radius;
+                uniform float bendPx;
+                uniform float caPx;
+                uniform float bright;
+
+                half4 main(float2 fragCoord) {
+                    float2 p = fragCoord - origin;
+                    float2 c = size * 0.5;
+                    float2 q = abs(p - c) - (c - radius);
+                    float sd = length(max(q, float2(0.0)))
+                        + min(max(q.x, q.y), 0.0) - radius;
+                    float inside = clamp(-sd / max(size.y * 0.5, 1.0), 0.0, 1.0);
+                    float edge = pow(1.0 - inside, 2.0);
+                    float2 dir = (p - c) / max(size, float2(1.0));
+                    float dl = length(dir);
+                    dir = dl > 0.001 ? dir / dl : float2(0.0, -1.0);
+                    float2 sp = fragCoord - dir * bendPx * edge;
+                    float ca = caPx * edge;
+                    half3 col;
+                    col.r = backdrop.eval(sp + dir * ca).r;
+                    col.g = backdrop.eval(sp).g;
+                    col.b = backdrop.eval(sp - dir * ca).b;
+                    half luma = dot(col, half3(0.299, 0.587, 0.114));
+                    col = mix(half3(luma), col, half(1.55));
+                    float v = clamp(p.y / max(size.y, 1.0), 0.0, 1.0);
+                    // 白底自适应:背景越亮,透光目标越偏灰蓝且混入越少,
+                    // 再压一层轻微暗 tint,保证胶囊轮廓可辨
+                    half3 tintTarget = mix(half3(1.0),
+                        half3(0.86, 0.89, 0.94), half(bright));
+                    col = mix(col, tintTarget,
+                        half((0.16 + 0.30 * pow(1.0 - v, 2.5))
+                            * (1.0 - 0.45 * bright)));
+                    col *= half(1.0 - 0.10 * bright);
+                    float rim = smoothstep(4.0, 0.0, abs(sd + 1.5));
+                    col += half(rim * 0.38 * (1.0 - 0.5 * bright));
+                    col -= half(rim * 0.22 * bright);
+                    col += half(pow(clamp(1.0 - v, 0.0, 1.0), 3.0) * 0.16);
+                    col -= half(pow(v, 3.0) * 0.07);
+                    return half4(clamp(col, half3(0.0), half3(1.0)), half(0.96));
+                }
+            """
+        }
     }
 
     /** 返回是否成功;失败已 restore,调用方不要再隐藏原底栏。 */
@@ -1197,24 +1607,21 @@ object GlassDock {
         for (i in 0 until cap.childCount) {
             val tv = cap.getChildAt(i) as? TextView ?: continue
             if (i == pos) {
-                // v0.2.5 选中态:白色透光玻璃药丸+黑字加粗,
-                // 不再是实心浅蓝大块(iOS 底栏观感)
+                // 选中态:与胶囊共用背景采样的液态玻璃药丸
+                // (v0.2.6 shader 折射/色散,失败降级透光渐变)+黑字加粗
                 tv.setTextColor(Color.rgb(20, 20, 24))
                 tv.typeface = Typeface.DEFAULT_BOLD
-                tv.background = GradientDrawable(
-                    GradientDrawable.Orientation.TOP_BOTTOM,
-                    intArrayOf(
-                        Color.argb(190, 255, 255, 255),
-                        Color.argb(120, 255, 255, 255)
-                    )
-                ).apply {
-                    shape = GradientDrawable.RECTANGLE
-                    cornerRadius = dp(tv.context, 25).toFloat()
-                    setStroke(dp(tv.context, 1), Color.argb(200, 255, 255, 255))
-                }
+                val pill = LiquidGlassDrawable(
+                    tv.context.resources.displayMetrics.density
+                )
+                pillDrawable = pill
+                lastBackdrop?.let { pill.setBackdrop(it, tv.left, tv.top) }
+                tv.background = pill
             } else {
-                tv.setTextColor(Color.rgb(60, 60, 67))
+                // 未选文字加深(v0.2.6 白底可读),带轻微白影托底
+                tv.setTextColor(Color.rgb(32, 34, 42))
                 tv.typeface = Typeface.DEFAULT
+                tv.setShadowLayer(2f, 0f, 1f, Color.argb(90, 255, 255, 255))
                 tv.background = null
             }
         }
@@ -1243,6 +1650,9 @@ object GlassDock {
             playerView?.translationY = 0f
             restorePlayerStyle()
             glassDrawable = null
+            pillDrawable = null
+            lastBackdrop?.let { if (!it.isRecycled) it.recycle() }
+            lastBackdrop = null
             (capsule?.parent as? ViewGroup)?.removeView(capsule)
         } catch (t: Throwable) {
             KuLog.e(TAG, "恢复原底栏异常", t)

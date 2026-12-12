@@ -32,11 +32,19 @@ object HookUtil {
         null
     }
 
-    /** 按名找方法(遍历类层级);paramCount<0 表示不限。 */
+    /**
+     * 按名找方法(遍历类层级);paramCount<0 表示不限。
+     *
+     * 安全红线:绝不爬进框架类(android/java/androidx 等包)找方法。
+     * v0.2.0 血案:AdditionalLayout 没声明 onAttachedToWindow,旧逻辑一路
+     * 爬到 android.view.View 并 hook 了它,结果全进程每个 View attach 都
+     * 触发 GlassDock 全树扫描+日志,主线程被拖死、酷狗闪退卡死。
+     * 方法只在框架父类里存在 = 定位失败,返回空,安静放弃。
+     */
     fun findMethods(clazz: Class<*>, name: String, paramCount: Int = -1): List<Method> {
         val out = mutableListOf<Method>()
         var c: Class<*>? = clazz
-        while (c != null && c != Any::class.java) {
+        while (c != null && c != Any::class.java && !isFrameworkClass(c)) {
             for (m in c.declaredMethods) {
                 if (m.name == name && (paramCount < 0 || m.parameterTypes.size == paramCount)) {
                     out.add(m)
@@ -109,6 +117,14 @@ object HookUtil {
         }
         if (ok > 0) KuLog.i("HookUtil", "已 hook $className#$methodName x$ok")
         return ok
+    }
+
+    /** 框架类判定:hook 目标方法绝不能落在这些类上(影响面 = 全进程)。 */
+    private fun isFrameworkClass(c: Class<*>): Boolean {
+        val n = c.name
+        return n.startsWith("android.") || n.startsWith("java.") ||
+            n.startsWith("javax.") || n.startsWith("androidx.") ||
+            n.startsWith("kotlin.") || n.startsWith("dalvik.")
     }
 
     /** before 返回此值 = 跳过原方法,返回 null(void 方法用)。 */

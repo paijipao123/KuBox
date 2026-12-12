@@ -15,6 +15,7 @@ import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import simple.hook.kubox.core.KuLog
 import simple.hook.kubox.core.Prefs
 
 /**
@@ -128,6 +129,19 @@ class SettingsActivity : Activity() {
             text = "查看内置日志"
             setOnClickListener {
                 startActivity(Intent(this@SettingsActivity, LogViewerActivity::class.java))
+            }
+        })
+        root.addView(Button(this).apply {
+            text = "清除日志"
+            setOnClickListener {
+                val n = KuLog.clearLogs()
+                toast(
+                    when {
+                        n > 0 -> "已清除 $n 个日志文件"
+                        n == 0 -> "没有日志文件可清"
+                        else -> "清除失败(可能未授予文件访问权限)"
+                    }
+                )
             }
         })
         root.addView(TextView(this).apply {

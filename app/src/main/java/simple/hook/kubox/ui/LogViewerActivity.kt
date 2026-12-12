@@ -15,6 +15,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import simple.hook.kubox.core.KuLog
 import simple.hook.kubox.core.Prefs
 import java.io.File
 
@@ -62,6 +63,10 @@ class LogViewerActivity : Activity() {
         btnRow.addView(Button(this).apply {
             text = "分享"
             setOnClickListener { shareLog() }
+        })
+        btnRow.addView(Button(this).apply {
+            text = "清除日志"
+            setOnClickListener { clearLogs() }
         })
         root.addView(btnRow)
 
@@ -135,6 +140,20 @@ class LogViewerActivity : Activity() {
         bodyView.text = if (kw.isEmpty()) rawText
         else rawText.lineSequence().filter { it.contains(kw, ignoreCase = true) }
             .joinToString("\n")
+    }
+
+    private fun clearLogs() {
+        val n = KuLog.clearLogs()
+        Toast.makeText(
+            this,
+            when {
+                n > 0 -> "已清除 $n 个日志文件"
+                n == 0 -> "没有日志文件可清"
+                else -> "清除失败(可能未授予文件访问权限)"
+            },
+            Toast.LENGTH_SHORT
+        ).show()
+        refreshFiles()
     }
 
     private fun copyLog() {

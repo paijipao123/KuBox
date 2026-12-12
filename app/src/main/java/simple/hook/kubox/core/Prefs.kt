@@ -56,11 +56,17 @@ object Prefs {
 
     @Volatile private var cache: Properties? = null
     @Volatile private var cacheMtime: Long = -1L
+    @Volatile private var lastCheckMs: Long = 0L
 
     private fun load(): Properties {
+        // 热路径节流:1 秒内直接用缓存,不反复 stat 配置文件
+        // (hook 回调/日志每行都会调 get,改开关最多延迟 1 秒生效)
+        val now = System.currentTimeMillis()
+        val hit = cache
+        if (hit != null && now - lastCheckMs < 1_000L) return hit
+        lastCheckMs = now
         val f = configFile()
         val mtime = if (f.exists()) f.lastModified() else 0L
-        val hit = cache
         if (hit != null && mtime == cacheMtime) return hit
         val p = Properties()
         try {
@@ -97,6 +103,7 @@ object Prefs {
             f.outputStream().use { p.store(it.writer(Charsets.UTF_8), "KuBox config") }
             cache = null
             cacheMtime = -1L
+            lastCheckMs = 0L
             lastError = null
             true
         } catch (t: Throwable) {

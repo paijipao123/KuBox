@@ -5,8 +5,10 @@ import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 /**
@@ -25,9 +27,16 @@ object KuLog {
     private const val KEEP_DAYS = 7
     private const val COUNT_SUMMARY_EVERY = 100L
 
-    private val executor = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "KuBox-Log").apply { isDaemon = true }
-    }
+    /**
+     * 有界队列:日志洪水时丢弃新日志而不是无限堆积拖死宿主
+     * (v0.2.0 GlassDock 误 hook View.onAttachedToWindow 时的教训)。
+     */
+    private val executor = ThreadPoolExecutor(
+        1, 1, 0L, TimeUnit.MILLISECONDS,
+        ArrayBlockingQueue(512),
+        { r -> Thread(r, "KuBox-Log").apply { isDaemon = true } },
+        ThreadPoolExecutor.DiscardPolicy()
+    )
     private val counters = ConcurrentHashMap<String, AtomicLong>()
     /** 上次清理的日期(yyyyMMdd);跨天后重新清理,不只跑进程首日。 */
     @Volatile private var lastCleanupDay = ""
@@ -59,6 +68,25 @@ object KuLog {
     }
 
     fun counterSnapshot(): Map<String, Long> = counters.mapValues { it.value.get() }
+
+    /**
+     * 清除全部日志文件(设置页/日志查看页按钮调用,模块进程)。
+     * 只删 logs 目录下 kubox-*.log*,不动配置。返回删除的文件数,
+     * 失败返回 -1。酷狗进程随后写日志会自动重建文件。
+     */
+    fun clearLogs(): Int {
+        return try {
+            val dir = Prefs.logDir()
+            val files = dir.listFiles()
+                ?.filter { it.isFile && it.name.startsWith("kubox-") }
+                ?: return 0
+            var deleted = 0
+            for (f in files) if (f.delete()) deleted++
+            if (deleted == files.size) deleted else -1
+        } catch (t: Throwable) {
+            -1
+        }
+    }
 
     private fun write(level: String, tag: String, msg: String) {
         if (!Prefs.get(Prefs.KEY_LOG_ENABLED)) return

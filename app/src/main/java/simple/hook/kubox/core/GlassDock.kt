@@ -111,6 +111,14 @@ import java.util.concurrent.atomic.AtomicInteger
  *    完整显示;KG12PlayingBarAvatarAnimView 唱片动画与专辑图
  *    错位露出橙色半圆并遮歌名,一并把其中心对齐专辑图中心
  *    (translation 位移,原值存档 restore 还原)。
+ *
+ * v0.2.7 真机反馈修复(用户「还是一大坨」):胶囊变深黑椭圆。
+ * 根因疑似 BitmapShader localMatrix 坐标映射方向与预期相反,
+ * shader 采样被 clamp 到采样图边缘暗像素,整块发黑;且亮度
+ * 自适应又压暗 tint。本版:采样坐标改由 shader uniform 显式
+ * 计算((fragCoord-origin+offset)/降采样倍数),不用 localMatrix;
+ * tint 固定浅色透光并设亮度下限(与浅色目标混 55%),绝不
+ * 整块变黑,白底靠细深描边+投影区分。折射/色散保留。
  */
 object GlassDock {
 
@@ -1340,26 +1348,24 @@ object GlassDock {
             if (bmp.isRecycled) return false
             val shader = obtainShader() ?: return false
             return try {
-                // 采样图覆盖胶囊区域:画布坐标 -> 采样图坐标
-                // 胶囊本体 offset=0;药丸 offset 为其在胶囊内位置,
-                // bounds 原点为药丸自身左上,故映射含 offset
-                val capW = bmp.width * CAPTURE_DOWNSCALE
-                val capH = bmp.height * CAPTURE_DOWNSCALE
-                val sx = bmp.width.toFloat() / capW
-                val sy = bmp.height.toFloat() / capH
-                val matrix = Matrix().apply {
-                    setScale(sx, sy)
-                    postTranslate(
-                        (backdropOffsetX - rect.left) * sx,
-                        (backdropOffsetY - rect.top) * sy
-                    )
-                }
+                // 采样图覆盖胶囊区域。v0.2.7:不用 BitmapShader
+                // localMatrix(映射方向与预期相反会采样到边缘暗
+                // 像素,真机胶囊整块发黑),坐标在 shader 内由
+                // origin/offset/downscale 显式算:胶囊本体 offset=0,
+                // 药丸 offset 为其在胶囊内位置
                 val bitmapShader = BitmapShader(
                     bmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP
-                ).apply { setLocalMatrix(matrix) }
+                )
                 shader.setInputShader("backdrop", bitmapShader)
                 shader.setFloatUniform("size", rect.width(), rect.height())
                 shader.setFloatUniform("origin", rect.left, rect.top)
+                shader.setFloatUniform(
+                    "offset",
+                    backdropOffsetX.toFloat(), backdropOffsetY.toFloat()
+                )
+                shader.setFloatUniform(
+                    "downscale", CAPTURE_DOWNSCALE.toFloat()
+                )
                 shader.setFloatUniform("radius", radius)
                 shader.setFloatUniform("bendPx", density * 16f)
                 shader.setFloatUniform("caPx", density * 1.6f)
@@ -1439,11 +1445,11 @@ object GlassDock {
 
         /** 边缘描边:深色外圈(白底对比度)+ 亮描边 + 内侧细高光。 */
         private fun drawEdgeStroke(canvas: Canvas, radius: Float) {
-            strokePaint.strokeWidth = density * 1.4f
+            // 细深描边(v0.2.7):浅玻璃在白底靠它+投影区分,
+            // 固定轻量 alpha,不随亮度加重成黑边
+            strokePaint.strokeWidth = density * 1.0f
             strokePaint.shader = null
-            strokePaint.color = Color.argb(
-                (40 + 70 * brightFactor).toInt(), 20, 24, 36
-            )
+            strokePaint.color = Color.argb(56, 20, 24, 36)
             canvas.drawRoundRect(rect, radius, radius, strokePaint)
             strokePaint.strokeWidth = density * 1.1f
             strokePaint.shader = LinearGradient(
@@ -1485,6 +1491,8 @@ object GlassDock {
                 uniform shader backdrop;
                 uniform float2 size;
                 uniform float2 origin;
+                uniform float2 offset;
+                uniform float downscale;
                 uniform float radius;
                 uniform float bendPx;
                 uniform float caPx;
@@ -1503,24 +1511,25 @@ object GlassDock {
                     dir = dl > 0.001 ? dir / dl : float2(0.0, -1.0);
                     float2 sp = fragCoord - dir * bendPx * edge;
                     float ca = caPx * edge;
+                    // 画布坐标 -> 采样图坐标(显式,不靠 localMatrix)
+                    float2 bp = (sp - origin + offset) / downscale;
+                    float2 bca = dir * ca / downscale;
                     half3 col;
-                    col.r = backdrop.eval(sp + dir * ca).r;
-                    col.g = backdrop.eval(sp).g;
-                    col.b = backdrop.eval(sp - dir * ca).b;
+                    col.r = backdrop.eval(bp + bca).r;
+                    col.g = backdrop.eval(bp).g;
+                    col.b = backdrop.eval(bp - bca).b;
                     half luma = dot(col, half3(0.299, 0.587, 0.114));
                     col = mix(half3(luma), col, half(1.55));
                     float v = clamp(p.y / max(size.y, 1.0), 0.0, 1.0);
-                    // 白底自适应:背景越亮,透光目标越偏灰蓝且混入越少,
-                    // 再压一层轻微暗 tint,保证胶囊轮廓可辨
-                    half3 tintTarget = mix(half3(1.0),
-                        half3(0.86, 0.89, 0.94), half(bright));
+                    // v0.2.7 浅色液态玻璃:固定浅透光 tint 并设
+                    // 亮度下限,与浅色目标混 55% 起,背景再暗也
+                    // 绝不整块变黑;白底靠细深描边+投影区分轮廓
+                    half3 tintTarget = half3(0.94, 0.96, 0.98);
                     col = mix(col, tintTarget,
-                        half((0.16 + 0.30 * pow(1.0 - v, 2.5))
-                            * (1.0 - 0.45 * bright)));
-                    col *= half(1.0 - 0.10 * bright);
+                        half(0.55 + 0.20 * pow(1.0 - v, 2.5)));
+                    col = max(col, half3(0.72, 0.75, 0.79));
                     float rim = smoothstep(4.0, 0.0, abs(sd + 1.5));
-                    col += half(rim * 0.38 * (1.0 - 0.5 * bright));
-                    col -= half(rim * 0.22 * bright);
+                    col += half(rim * 0.30);
                     col += half(pow(clamp(1.0 - v, 0.0, 1.0), 3.0) * 0.16);
                     col -= half(pow(v, 3.0) * 0.07);
                     return half4(clamp(col, half3(0.0), half3(1.0)), half(0.96));

@@ -36,6 +36,22 @@ import android.widget.TextView
  *    内其它同类可见容器一并藏,不赌单层;
  * 3. 隐藏后 0.6/2s 校验复扫:仍有可见候选就补藏,日志记录
  *    隐藏前后 visibility/bounds,确认藏对层。
+ *
+ * v0.2.7 真机反馈修复(顶栏藏了但留大白空带+侧边两坨灰):
+ * topdump 结构:TingMainLayout 下头部容器 KGUIRelativeLayout
+ * y=0 h=255(状态栏 120+顶栏 135),搜索框 y=255,内容
+ * y=393。顶栏本体 GONE 后头部容器没塌,白空带即它。本版:
+ * 1. 头部容器高度收至 120(只留状态栏区),同行侧边栏按钮/
+ *    汉堡图标一并藏,clipChildren 防溢出绘制;
+ * 2. 布局落定后校验搜索框 y:仍在原位(绝对定位没自动补位)
+ *    则搜索容器 translationY 上移顶栏高、内容 RecyclerView
+ *    顶部 padding 减顶栏高,搜索+内容整体补位到顶部;
+ * 3. 侧边灰条排查:topdump 有 MaskView w=1320(超屏宽 1080)
+ *    与「关闭侧边栏」View w=1200,疑似侧边栏遮罩露灰边。
+ *    主 tab 页把其 alpha 收至 0(只动 alpha 不动 visibility,
+ *    只收一次;侧边栏打开时宿主重置 alpha 不受影响,打开
+ *    功能不破坏),日志记录 bounds/alpha 供确认。
+ * 全部原值存档,restore 还原;调整只做一次,幂等有界。
  */
 object TopTabHook {
 
@@ -76,6 +92,17 @@ object TopTabHook {
     @Volatile private var verifyRounds = 0
     @Volatile private var loggedFound = false
     @Volatile private var dumpedTopOnce = false
+    /** 头部容器原 lp 高度,restore 还原(v0.2.7)。 */
+    private val adjustedHeights = mutableListOf<Pair<View, Int>>()
+    /** 补位 translationY 原值,restore 还原。 */
+    private val adjustedTranslations = mutableListOf<Pair<View, Float>>()
+    /** 内容 RecyclerView 原顶部 padding,restore 还原。 */
+    private val adjustedPaddings = mutableListOf<Pair<View, Int>>()
+    /** 侧边栏遮罩原 alpha,restore 还原。 */
+    private val savedMaskAlphas = mutableListOf<Pair<View, Float>>()
+    @Volatile private var headerCollapsed = false
+    @Volatile private var contentShifted = false
+    @Volatile private var maskTamed = false
 
     fun install(cl: ClassLoader) {
         // 开关关:一个 hook 都不装,零开销(改开关需重启酷狗才装 hook;
@@ -148,6 +175,9 @@ object TopTabHook {
             if (hiddenBars.isNotEmpty() && hiddenBars.any { isInTree(it, decor) }) {
                 // 已藏且还在树内:只压回 GONE,零扫描(校验复扫另行有界触发)
                 hiddenBars.forEach { enforceHidden(it) }
+                // 头部塌陷/遮罩收起若还没做成(等 layout),在此补做,幂等
+                collapseHeader(decor)
+                tameSideMask(decor)
                 return
             }
             val now = System.currentTimeMillis()
@@ -194,73 +224,239 @@ object TopTabHook {
                         "shown=${bar.isShown} y=${loc[1]} h=${bar.height}"
                 )
             }
-            collapseContentUp(decor)
+            collapseHeader(decor)
+            tameSideMask(decor)
         }, 300)
     }
 
     /**
-     * 顶栏补位(v0.2.6 用户要求):隐藏后下方界面整体上移补空位,
-     * 搜索框贴状态栏下方,不留空白带。GONE 在流式布局里自动
-     * 塌陷;若父容器固定高度/绝对定位导致内容没上移,找搜索框
-     * 所在的大内容容器,负 topMargin 上移约顶栏高。有界幂等:
-     * 只调整一次、位移封顶顶栏高、原值存档 restore 还原。
-     * 判定:搜索提示文案的窗口 y 仍大于顶栏高+状态栏量级,
-     * 说明中间留了空白带。
+     * 头部容器塌陷(v0.2.7):顶栏本体 GONE 后,装它的头部容器
+     * (真机 KGUIRelativeLayout y=0 h=255=状态栏 120+顶栏 135)
+     * 没塌,留下一大片白空带。本版把头部高度收至 h-顶栏高
+     * (只留状态栏区),同行侧边栏按钮/汉堡图标一并藏,clip
+     * 防子 view 溢出绘制。只调一次、原值存档 restore 还原。
+     * 布局落定后校验搜索框位置,没自动补位再手动上移内容。
      */
-    private fun collapseContentUp(decor: View) {
-        if (collapseChecked || hiddenBars.isEmpty()) return
+    private fun collapseHeader(decor: View) {
+        if (headerCollapsed || hiddenBars.isEmpty()) return
         try {
             val barH = hiddenBars.maxOfOrNull { it.height }?.takeIf { it > 0 }
                 ?: return
+            // 找头部容器:hiddenBar 父链上高度约 状态栏+顶栏、
+            // 贴顶、近全宽的祖先(真机 h=255,顶栏 h=135)
+            var header: View? = null
+            val loc = IntArray(2)
+            for (bar in hiddenBars) {
+                var p = bar.parent as? View
+                while (p != null && p !== decor) {
+                    p.getLocationInWindow(loc)
+                    if (p.height in (barH + 60)..(barH + 220) &&
+                        loc[1] <= 20 &&
+                        (decor.width <= 0 || p.width >= decor.width * 9 / 10)
+                    ) {
+                        if (header == null || p.height < header.height) header = p
+                        break
+                    }
+                    p = p.parent as? View
+                }
+            }
+            val head = header ?: run {
+                KuLog.d(TAG, "顶栏补位:未找到头部容器,跳过塌陷")
+                headerCollapsed = true
+                return
+            }
+            // 同行残留(侧边栏按钮/汉堡图标):头部内位于顶栏行
+            // (y>=头部高-顶栏高-10)、高度在栏量级的可见子 view
+            // 一并藏,不留悬空图标;含搜索框的容器绝不藏
+            val rowTop = head.height - barH - 10
+            val rowViews = mutableListOf<View>()
+            fun collect(v: View, depth: Int) {
+                if (depth > 3 || rowViews.size > 12) return
+                if (v !== head && v.visibility == View.VISIBLE &&
+                    !hiddenBars.contains(v)
+                ) {
+                    v.getLocationInWindow(loc)
+                    if (loc[1] >= rowTop && v.height in 20..(barH + 40) &&
+                        !containsSearchHint(v)
+                    ) {
+                        rowViews.add(v)
+                        return
+                    }
+                }
+                if (v is ViewGroup) {
+                    for (i in 0 until v.childCount) collect(v.getChildAt(i), depth + 1)
+                }
+            }
+            collect(head, 0)
+            for (v in rowViews) {
+                KuLog.i(
+                    TAG,
+                    "隐藏顶栏同行残留 ${v.javaClass.simpleName} " +
+                        "w=${v.width} h=${v.height}"
+                )
+                hiddenBars.add(v)
+                enforceHidden(v)
+            }
+            if (head is ViewGroup) head.clipChildren = true
+            val lp = head.layoutParams
+            val target = (head.height - barH).coerceAtLeast(0)
+            if (lp != null && lp.height != target) {
+                adjustedHeights.add(head to lp.height)
+                lp.height = target
+                head.layoutParams = lp
+                head.requestLayout()
+                (head.parent as? View)?.requestLayout()
+                KuLog.i(
+                    TAG,
+                    "顶栏补位:头部容器 ${head.javaClass.simpleName} " +
+                        "高度收至 ${target}px(原 ${target + barH}px)"
+                )
+            }
+            headerCollapsed = true
+            // 布局落定后校验搜索框是否已补位到顶部
+            mainHandler.postDelayed({ shiftContentUpIfNeeded(decor, barH) }, 350)
+        } catch (t: Throwable) {
+            KuLog.e(TAG, "顶栏头部塌陷异常(保持现状)", t)
+            headerCollapsed = true
+        }
+    }
+
+    /**
+     * 内容补位校验(v0.2.7):头部塌陷后若搜索框仍在原 y
+     * (真机原 y=292,补位后应约 157),说明是绝对定位没自动
+     * 上移,手动:搜索容器 translationY 上移顶栏高,内容
+     * RecyclerView 顶部 padding 减顶栏高(内容随之上移且
+     * 底部仍填满)。只做一次,原值存档 restore 还原。
+     */
+    private fun shiftContentUpIfNeeded(decor: View, barH: Int) {
+        if (contentShifted) return
+        try {
             val hint = findSearchHintView(decor) ?: run {
-                collapseChecked = true
+                contentShifted = true
                 return
             }
             val loc = IntArray(2)
             hint.getLocationInWindow(loc)
-            val ctx = decor.context
-            // 搜索框正常应贴状态栏下方:y 约状态栏高+小间距。
-            // 若 y 还大于顶栏高+64dp,说明顶栏空位没补上
-            val threshold = barH + dp(ctx, 64)
-            if (loc[1] <= threshold) {
-                KuLog.d(TAG, "顶栏补位:内容已上移(搜索框 y=${loc[1]}),无需调整")
-                collapseChecked = true
+            // 补位成功时搜索提示 y 约 状态栏120+框内偏移37=157;
+            // 仍 >210 说明空带还在(v0.2.6 阈值太宽误判已上移)
+            if (loc[1] <= 210) {
+                KuLog.d(TAG, "顶栏补位:搜索框已到顶部 y=${loc[1]},无需手动上移")
+                contentShifted = true
                 return
             }
-            // 找搜索框上方的大内容容器:向上爬到高度超半屏的祖先,
-            // 对它负 margin,搜索框与下方内容整体上移
-            var content: View = hint
-            var p = hint.parent as? View
-            while (p != null && p !== decor) {
-                if (p.height > decor.height / 2) {
-                    content = p
-                    break
-                }
-                content = p
+            // 搜索容器:KG11SearcherView 的祖先中直接挂在
+            // TingMainLayout 下的那层,translationY 上移
+            val searcher = findViewByClass(decor, "KG11SearcherView") ?: hint
+            var container: View = searcher
+            var p = searcher.parent as? View
+            while (p != null && p !== decor &&
+                p.javaClass.simpleName != "TingMainLayout"
+            ) {
+                container = p
                 p = p.parent as? View
             }
-            val lp = content.layoutParams as? android.view.ViewGroup.MarginLayoutParams
-            if (lp == null || adjustedContent.any { it.first === content }) {
-                collapseChecked = true
-                return
+            if (adjustedTranslations.none { it.first === container }) {
+                adjustedTranslations.add(container to container.translationY)
+                container.translationY -= barH
+                KuLog.i(
+                    TAG,
+                    "顶栏补位:搜索容器 ${container.javaClass.simpleName} " +
+                        "上移 ${barH}px(搜索框原 y=${loc[1]})"
+                )
             }
-            val shift = minOf(barH, loc[1] - dp(ctx, 48))
-            if (shift <= 0) {
-                collapseChecked = true
-                return
+            // 内容列表:顶部 padding 减顶栏高,内容整体补位
+            for (cls in listOf(
+                "TingRecPullToRefreshRecyclerView", "TingRecRecyclerView"
+            )) {
+                val rv = findViewByClass(decor, cls) ?: continue
+                if (rv.paddingTop >= barH / 2 &&
+                    adjustedPaddings.none { it.first === rv }
+                ) {
+                    adjustedPaddings.add(rv to rv.paddingTop)
+                    rv.setPadding(
+                        rv.paddingLeft, rv.paddingTop - barH,
+                        rv.paddingRight, rv.paddingBottom
+                    )
+                    KuLog.i(TAG, "顶栏补位:内容 $cls 顶部 padding 减 ${barH}px")
+                }
+                break
             }
-            adjustedContent.add(content to lp.topMargin)
-            lp.topMargin -= shift
-            content.layoutParams = lp
+            contentShifted = true
             collapseChecked = true
-            KuLog.i(
-                TAG,
-                "顶栏补位:内容容器 ${content.javaClass.simpleName} " +
-                    "上移 ${shift}px(搜索框原 y=${loc[1]})"
-            )
         } catch (t: Throwable) {
-            KuLog.e(TAG, "顶栏补位异常(保持现状)", t)
-            collapseChecked = true
+            KuLog.e(TAG, "顶栏内容补位异常(保持现状)", t)
+            contentShifted = true
+        }
+    }
+
+    /** 有界 BFS 按类名 simpleName 找第一个可见 view。 */
+    private fun findViewByClass(decor: View, simpleName: String): View? {
+        var budget = MAX_SCAN_NODES
+        val queue = ArrayDeque<Pair<View, Int>>()
+        queue.add(decor to 0)
+        while (queue.isNotEmpty()) {
+            if (budget-- <= 0) break
+            val (v, depth) = queue.removeFirst()
+            if (depth > MAX_SCAN_DEPTH) continue
+            if (v !== decor && v.javaClass.simpleName == simpleName &&
+                v.visibility == View.VISIBLE
+            ) return v
+            if (v is ViewGroup && v.visibility == View.VISIBLE) {
+                for (i in 0 until v.childCount) queue.add(v.getChildAt(i) to depth + 1)
+            }
+        }
+        return null
+    }
+
+    /**
+     * 侧边灰条收起(v0.2.7):topdump 里 MaskView w=1320、
+     * 「关闭侧边栏」View w=1200,均超屏宽 1080 且 vis=0,
+     * 疑似侧边栏遮罩在左右边缘露灰边。只把 alpha 收至 0
+     * (不动 visibility/点击),且只收一次:侧边栏打开时宿主
+     * 重置 alpha 的话遮罩照常工作,不破坏打开功能;日志记录
+     * bounds/alpha/translationX 供确认是不是它。
+     */
+    private fun tameSideMask(decor: View) {
+        if (maskTamed || decor.width <= 0) return
+        try {
+            var budget = MAX_SCAN_NODES
+            val loc = IntArray(2)
+            val queue = ArrayDeque<Pair<View, Int>>()
+            queue.add(decor to 0)
+            var found = 0
+            while (queue.isNotEmpty()) {
+                if (budget-- <= 0) break
+                val (v, depth) = queue.removeFirst()
+                if (depth > MAX_SCAN_DEPTH) continue
+                if (v !== decor && v.width > decor.width &&
+                    v.visibility == View.VISIBLE &&
+                    (v.javaClass.simpleName == "MaskView" ||
+                        v.contentDescription?.toString() == "关闭侧边栏")
+                ) {
+                    v.getLocationInWindow(loc)
+                    KuLog.i(
+                        TAG,
+                        "侧边遮罩候选 ${v.javaClass.simpleName} " +
+                            "x=${loc[0]} y=${loc[1]} w=${v.width} h=${v.height} " +
+                            "alpha=${v.alpha} tx=${v.translationX}"
+                    )
+                    if (v.alpha > 0.01f) {
+                        savedMaskAlphas.add(v to v.alpha)
+                        v.alpha = 0f
+                        found++
+                    }
+                }
+                if (v is ViewGroup && v.visibility == View.VISIBLE) {
+                    for (i in 0 until v.childCount) {
+                        queue.add(v.getChildAt(i) to depth + 1)
+                    }
+                }
+            }
+            if (found > 0) KuLog.i(TAG, "侧边遮罩 alpha 已收起 $found 个")
+            maskTamed = true
+        } catch (t: Throwable) {
+            KuLog.e(TAG, "侧边遮罩收起异常(保持现状)", t)
+            maskTamed = true
         }
     }
 
@@ -316,7 +512,9 @@ object TopTabHook {
     }
 
     private fun restore() {
-        if (hiddenBars.isEmpty()) return
+        if (hiddenBars.isEmpty() && adjustedHeights.isEmpty() &&
+            savedMaskAlphas.isEmpty()
+        ) return
         try {
             hiddenBars.forEach {
                 it.visibility = View.VISIBLE
@@ -328,13 +526,31 @@ object TopTabHook {
                     v.layoutParams = lp
                 }
             }
+            adjustedHeights.forEach { (v, origH) ->
+                v.layoutParams?.let { lp ->
+                    lp.height = origH
+                    v.layoutParams = lp
+                }
+            }
+            adjustedTranslations.forEach { (v, origTy) -> v.translationY = origTy }
+            adjustedPaddings.forEach { (v, origTop) ->
+                v.setPadding(v.paddingLeft, origTop, v.paddingRight, v.paddingBottom)
+            }
+            savedMaskAlphas.forEach { (v, origAlpha) -> v.alpha = origAlpha }
             KuLog.i(TAG, "顶部 tab 栏已恢复显示(开关关闭)")
         } catch (t: Throwable) {
             KuLog.e(TAG, "恢复顶部栏异常", t)
         }
         hiddenBars.clear()
         adjustedContent.clear()
+        adjustedHeights.clear()
+        adjustedTranslations.clear()
+        adjustedPaddings.clear()
+        savedMaskAlphas.clear()
         collapseChecked = false
+        headerCollapsed = false
+        contentShifted = false
+        maskTamed = false
         verifyRounds = 0
     }
 

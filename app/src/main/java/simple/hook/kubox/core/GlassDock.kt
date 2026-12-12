@@ -10,14 +10,18 @@ import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.RectF
+import android.graphics.Outline
 import android.graphics.Shader
+import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
+import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewOutlineProvider
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -81,6 +85,16 @@ import java.util.concurrent.atomic.AtomicInteger
  *    节流刷新且耗时自适应停用)+ 高饱和透光 + 顶部镜面高光
  *    渐变 + 边缘亮描边 + 底部内阴影;采样失败降级为半透明
  *    玻璃渐变,绝不卡死。
+ *
+ * v0.2.5 真机打磨(用户「感觉好怪啊」):
+ * 1. 胶囊收细长:条目高 56->50dp、内边距收紧,总高约 60dp,
+ *    宽度按内容自适应;选中态改白色透光玻璃药丸+黑字加粗,
+ *    不再是占一半的实心浅蓝大块;
+ * 2. 播放条悬浮圆角:播放条与背景层左右留 12dp 边距、圆角
+ *    20dp 裁剪,不再是整条米色矩形压内容;歌名关跑马灯滚动
+ *    (真机截图「Wait」只剩「it」即滚动中途),省略号截断保
+ *    开头完整。边距只动横向,不改高度/量测,无反馈环;
+ *    restore 逐一还原边距/圆角/文字状态。
  */
 object GlassDock {
 
@@ -100,14 +114,14 @@ object GlassDock {
     private const val MAX_DUMP_LINES = 60
     /** 胶囊贴底安全间距(dp,v0.2.4 互换位置后胶囊在最底部)。 */
     private const val CAPSULE_BOTTOM_DP = 12
-    /** 胶囊条目最小高度(dp,v0.2.4 放大按钮)。 */
-    private const val ITEM_MIN_HEIGHT_DP = 56
-    /** 胶囊上下内边距(dp)。 */
-    private const val CAPSULE_PAD_V_DP = 6
+    /** 胶囊条目最小高度(dp,v0.2.5 收细长,触摸区仍够大)。 */
+    private const val ITEM_MIN_HEIGHT_DP = 50
+    /** 胶囊上下内边距(dp),胶囊总高约 60dp。 */
+    private const val CAPSULE_PAD_V_DP = 5
     /** 胶囊与上移后播放条之间的间距(dp)。 */
     private const val GAP_BELOW_PLAYER_DP = 8
     /**
-     * 播放条上移量(dp):胶囊总高(56+6*2=68)+贴底间距+间隙。
+     * 播放条上移量(dp):胶囊总高(50+5*2=60)+贴底间距+间隙。
      * 纯常量,不参与量测/layout,杜绝 v0.2.2 式反馈环。
      */
     private const val PLAYER_SHIFT_DP =
@@ -161,6 +175,15 @@ object GlassDock {
     /** BottomBackgroundView 固定目标高度(px,0=未定):定一次,幂等执行。 */
     @Volatile private var bgTargetHeightPx: Int = 0
     private val warnedBadMeasure = AtomicBoolean(false)
+    /** 已做悬浮圆角样式的播放条/背景层实例(v0.2.5),restore 还原。 */
+    @Volatile private var styledPlayer: View? = null
+    @Volatile private var styledBg: View? = null
+    private var playerOrigMargins: IntArray? = null
+    private var bgOrigMargins: IntArray? = null
+    @Volatile private var playerOrigElevation: Float = 0f
+    /** 歌名等 TextView 原状态(ellipsize/isSelected),关跑马灯后还原用。 */
+    private val savedTextStates =
+        mutableListOf<Triple<TextView, TextUtils.TruncateAt?, Boolean>>()
     @Volatile private var layoutListener: View.OnLayoutChangeListener? = null
     @Volatile private var listenerPlayer: View? = null
     @Volatile private var bgOriginalGravity: Int = Gravity.NO_GRAVITY
@@ -629,6 +652,119 @@ object GlassDock {
         collapseBackground(root)
         // collapseBackground 可能刚找到 bgView,补上上移
         bgView?.let { if (it.translationY != shift) it.translationY = shift }
+        // 播放条悬浮圆角+歌名关跑马灯(幂等,实例没变零操作)
+        styleFloatingPlayer(root)
+    }
+
+    /**
+     * 播放条悬浮圆角(v0.2.5):播放条与背景层左右各留 12dp、
+     * 圆角 20dp 裁剪,观感与下方胶囊成套,不再是整条矩形。
+     * 只动横向边距与裁剪,不改高度、不参与量测,无反馈环;
+     * 边距变更触发的 layout 回调进来时实例已样式化,零操作。
+     * 歌名跑马灯关闭:真机截图歌名滚动中途被专辑图遮住一截,
+     * 改省略号截断保证开头完整显示。原状态全存,restore 还原。
+     */
+    private fun styleFloatingPlayer(root: ViewGroup) {
+        val player = playerView
+        if (player != null && styledPlayer !== player) {
+            restorePlayerStyle()
+            styledPlayer = player
+            playerOrigMargins = marginsOf(player)
+            playerOrigElevation = player.elevation
+            applyFloatingShape(player)
+            if (player.elevation < dp(root.context, 6)) {
+                player.elevation = dp(root.context, 6).toFloat()
+            }
+            stopTitleMarquee(player)
+        }
+        val bg = bgView
+        if (bg != null && styledBg !== bg) {
+            styledBg = bg
+            bgOrigMargins = marginsOf(bg)
+            applyFloatingShape(bg)
+        }
+    }
+
+    private fun marginsOf(v: View): IntArray? {
+        val lp = v.layoutParams as? ViewGroup.MarginLayoutParams ?: return null
+        return intArrayOf(lp.leftMargin, lp.topMargin, lp.rightMargin, lp.bottomMargin)
+    }
+
+    private fun applyFloatingShape(v: View) {
+        val m = dp(v.context, 12)
+        (v.layoutParams as? ViewGroup.MarginLayoutParams)?.let { lp ->
+            if (lp.leftMargin != m || lp.rightMargin != m) {
+                lp.leftMargin = m
+                lp.rightMargin = m
+                v.layoutParams = lp
+            }
+        }
+        val radius = dp(v.context, 20).toFloat()
+        v.outlineProvider = object : ViewOutlineProvider() {
+            override fun getOutline(view: View, outline: Outline) {
+                outline.setRoundRect(0, 0, view.width, view.height, radius)
+            }
+        }
+        v.clipToOutline = true
+    }
+
+    /** 关播放条内 TextView 跑马灯(有界扫描),原状态存档供还原。 */
+    private fun stopTitleMarquee(player: View) {
+        var budget = 120
+        fun walk(v: View, depth: Int) {
+            if (budget-- <= 0 || depth > 6) return
+            if (v is TextView &&
+                (v.ellipsize == TextUtils.TruncateAt.MARQUEE || v.isSelected)
+            ) {
+                savedTextStates.add(Triple(v, v.ellipsize, v.isSelected))
+                v.ellipsize = TextUtils.TruncateAt.END
+                v.isSelected = false
+            }
+            if (v is ViewGroup) for (i in 0 until v.childCount) walk(v.getChildAt(i), depth + 1)
+        }
+        walk(player, 0)
+        if (savedTextStates.isNotEmpty()) {
+            KuLog.d(TAG, "播放条歌名跑马灯已关 ${savedTextStates.size} 处")
+        }
+    }
+
+    /** 还原播放条/背景层边距、圆角裁剪与文字状态(v0.2.5 样式)。 */
+    private fun restorePlayerStyle() {
+        try {
+            styledPlayer?.let { v ->
+                v.clipToOutline = false
+                v.outlineProvider = ViewOutlineProvider.BACKGROUND
+                v.elevation = playerOrigElevation
+                restoreMargins(v, playerOrigMargins)
+            }
+            styledBg?.let { v ->
+                v.clipToOutline = false
+                v.outlineProvider = ViewOutlineProvider.BACKGROUND
+                restoreMargins(v, bgOrigMargins)
+            }
+            savedTextStates.forEach { (tv, ellipsize, selected) ->
+                tv.ellipsize = ellipsize
+                tv.isSelected = selected
+            }
+        } catch (t: Throwable) {
+            KuLog.e(TAG, "还原播放条样式异常", t)
+        }
+        styledPlayer = null
+        styledBg = null
+        playerOrigMargins = null
+        bgOrigMargins = null
+        savedTextStates.clear()
+    }
+
+    private fun restoreMargins(v: View, orig: IntArray?) {
+        if (orig == null) return
+        (v.layoutParams as? ViewGroup.MarginLayoutParams)?.let { lp ->
+            lp.leftMargin = orig[0]
+            lp.topMargin = orig[1]
+            lp.rightMargin = orig[2]
+            lp.bottomMargin = orig[3]
+            v.layoutParams = lp
+        }
     }
 
     // ---------- 液态玻璃背景采样 ----------
@@ -1002,12 +1138,12 @@ object GlassDock {
         items.forEachIndexed { pos, (item, label, _) ->
             val tv = TextView(ctx).apply {
                 text = label
-                // v0.2.4 放大按钮:大号文字药丸,触摸区 56dp 高量级
-                textSize = 16f
+                // v0.2.5 细长胶囊:紧凑文字药丸,触摸区 50dp 高
+                textSize = 15f
                 gravity = Gravity.CENTER
-                minimumWidth = dp(ctx, 96)
+                minimumWidth = dp(ctx, 76)
                 minimumHeight = dp(ctx, ITEM_MIN_HEIGHT_DP)
-                setPadding(dp(ctx, 24), dp(ctx, 14), dp(ctx, 24), dp(ctx, 14))
+                setPadding(dp(ctx, 18), dp(ctx, 10), dp(ctx, 18), dp(ctx, 10))
                 setOnClickListener {
                     try {
                         item.performClick()
@@ -1061,21 +1197,24 @@ object GlassDock {
         for (i in 0 until cap.childCount) {
             val tv = cap.getChildAt(i) as? TextView ?: continue
             if (i == pos) {
-                tv.setTextColor(Color.rgb(0, 122, 255))
-                // 选中药丸同样玻璃质感:透光渐变 + 亮描边
+                // v0.2.5 选中态:白色透光玻璃药丸+黑字加粗,
+                // 不再是实心浅蓝大块(iOS 底栏观感)
+                tv.setTextColor(Color.rgb(20, 20, 24))
+                tv.typeface = Typeface.DEFAULT_BOLD
                 tv.background = GradientDrawable(
                     GradientDrawable.Orientation.TOP_BOTTOM,
                     intArrayOf(
-                        Color.argb(120, 140, 200, 255),
-                        Color.argb(70, 0, 122, 255)
+                        Color.argb(190, 255, 255, 255),
+                        Color.argb(120, 255, 255, 255)
                     )
                 ).apply {
                     shape = GradientDrawable.RECTANGLE
-                    cornerRadius = dp(tv.context, 28).toFloat()
-                    setStroke(dp(tv.context, 1), Color.argb(160, 255, 255, 255))
+                    cornerRadius = dp(tv.context, 25).toFloat()
+                    setStroke(dp(tv.context, 1), Color.argb(200, 255, 255, 255))
                 }
             } else {
                 tv.setTextColor(Color.rgb(60, 60, 67))
+                tv.typeface = Typeface.DEFAULT
                 tv.background = null
             }
         }
@@ -1100,8 +1239,9 @@ object GlassDock {
                     bg.layoutParams = lp
                 }
             }
-            // 还原播放条上移(v0.2.4 互换位置)
+            // 还原播放条上移(v0.2.4 互换位置)+悬浮圆角样式(v0.2.5)
             playerView?.translationY = 0f
+            restorePlayerStyle()
             glassDrawable = null
             (capsule?.parent as? ViewGroup)?.removeView(capsule)
         } catch (t: Throwable) {

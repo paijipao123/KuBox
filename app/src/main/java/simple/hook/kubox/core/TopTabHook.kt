@@ -12,12 +12,14 @@ import android.widget.TextView
  * v0.2.4 用户新增需求,独立开关 KEY_HIDE_TOP_TAB,默认开。
  *
  * 定位依据(侦察产物 ~/workspace/kugou-mod/all_classes.txt,20.9.4):
- * 顶部栏相关类名候选有 tabting/widget/swipetab/KGTingMainSwipeTabView
- * 与 tabting/x/view/KGXRecSwipeTabViewGroup(推荐页顶部 swipe tab 组),
- * 但侦察未拿到其方法签名,硬 hook 声明方法不可靠;故采用文案定位:
- * 在 decor 树内有界扫描找 刷歌/推荐/乐库/AI唱/福利 文案 TextView,
- * 取共同祖先,若祖先链上有上述候选类名优先藏该节点,否则藏共同祖先
- * 并有限上收(高度上限把关,绝不误伤搜索框与下方内容)。
+ * v0.2.4 用的候选类名 KGTingMainSwipeTabView/KGXRecSwipeTabViewGroup
+ * 在类名表里根本不存在,且真机文案扫描零命中——顶部栏应是
+ * com.kugou.android.app.tabting.KG12DynamicSwipeTabView(Group)
+ * 自定义绘制,文案不是 TextView。v0.2.5 改为:decor 全树 BFS
+ * 有界扫描(浅层优先,防 DFS 被内容区深树耗尽预算;顶部区域外
+ * 子树剪枝),类名直达候选优先,文案(TextView/contentDescription)
+ * 定位兜底;仍失败且 DEBUG 开时 dump 顶部区域 view 树一次。
+ * 藏后有限上收(高度上限把关,绝不误伤搜索框与下方内容)。
  *
  * 触发有界:只借 AdditionalLayout 自行声明的 onWindowFocusChanged 与
  * XTingMainFragment.onMainTabChanged 两个既有触发点(与 GlassDock
@@ -33,14 +35,16 @@ object TopTabHook {
 
     /** 顶部栏文案(真机截图:刷歌/推荐/乐库/AI唱/福利/乐…)。 */
     private val TOP_LABELS = setOf("刷歌", "推荐", "乐库", "AI唱", "福利")
-    /** 候选容器类名(侦察类名表),祖先链命中优先藏它。 */
+    /** 候选容器类名(侦察类名表实查):Group 优先于 View 本体。 */
     private val CANDIDATE_CLASSES = listOf(
+        "KG12DynamicSwipeTabViewGroup",
+        "KG12DynamicSwipeTabView",
         "KGXRecSwipeTabViewGroup",
         "KGTingMainSwipeTabView"
     )
-    /** 扫描预算:decor 树比 AdditionalLayout 大,给足但有界。 */
-    private const val MAX_SCAN_NODES = 3000
-    private const val MAX_SCAN_DEPTH = 16
+    /** 扫描预算:BFS 浅层优先 + 顶部区域剪枝,给足但有界。 */
+    private const val MAX_SCAN_NODES = 8000
+    private const val MAX_SCAN_DEPTH = 20
     /** 两次扫描最小间隔,防焦点/切 tab 连发。 */
     private const val MIN_SCAN_INTERVAL_MS = 2_000L
     /** 顶部栏高度上限(dp):超过必是误定位(把内容区算进来了),放弃。 */
@@ -55,6 +59,7 @@ object TopTabHook {
     @Volatile private var lastScanMs = 0L
     @Volatile private var pendingPosted = false
     @Volatile private var loggedFound = false
+    @Volatile private var dumpedTopOnce = false
 
     fun install(cl: ClassLoader) {
         // 开关关:一个 hook 都不装,零开销(改开关需重启酷狗才装 hook;
@@ -151,70 +156,137 @@ object TopTabHook {
     }
 
     /**
-     * 文案定位:有界扫描 decor,收集顶部区域内文案命中
-     * TOP_LABELS 的可见 TextView;需至少 3 个不同文案且含「推荐」
-     * 才认定是顶部栏(防单点同名误伤)。取共同祖先,祖先链上有
-     * 候选容器类名则优先该节点;再有限上收(父高不超上限且只比
-     * 当前高一点点,防把搜索框/内容一起藏掉)。高度超上限放弃。
+     * 定位顶部栏(v0.2.5):decor 全树 BFS 有界扫描,一次收集
+     * 1. 类名直达候选(KG12DynamicSwipeTabViewGroup 等,自定义
+     *    绘制无 TextView 文案,这是主路线):可见、位于顶部区域、
+     *    高度在栏量级、宽度够大才认定,Group 优先;
+     * 2. 文案命中(TextView 文本或任意 view 的 contentDescription
+     *    等于 刷歌/推荐/乐库/AI唱/福利)兜底:至少 3 个不同文案
+     *    且含「推荐」取共同祖先。
+     * BFS 浅层优先防 DFS 被内容区深树耗尽预算;顶部区域之下的
+     * 子树剪枝(深度>=3 且整棵在顶部区下方)。选中目标后有限
+     * 上收(父高不超上限、不含搜索框)。仍失败且 DEBUG 开时
+     * dump 顶部区域 view 树一次供下轮定位。
      */
     private fun locateTopBar(decor: View): View? {
         val ctx = decor.context
         val maxBarH = dp(ctx, MAX_BAR_HEIGHT_DP)
+        val minBarH = dp(ctx, 20)
         val topZone = if (decor.height > 0) (decor.height * TOP_ZONE_RATIO).toInt()
         else Int.MAX_VALUE
-        val hits = mutableListOf<Pair<String, TextView>>()
+        val hits = mutableListOf<Pair<String, View>>()
+        val candidates = mutableListOf<View>()
         var budget = MAX_SCAN_NODES
         val loc = IntArray(2)
-        fun walk(v: View, depth: Int) {
-            if (budget-- <= 0 || depth > MAX_SCAN_DEPTH) return
-            if (v.visibility == View.VISIBLE && v is TextView) {
-                val text = v.text?.toString()?.trim().orEmpty()
-                if (text in TOP_LABELS) {
-                    v.getLocationInWindow(loc)
-                    if (loc[1] in 0..topZone) hits.add(text to v)
+        val queue = ArrayDeque<Pair<View, Int>>()
+        queue.add(decor to 0)
+        while (queue.isNotEmpty()) {
+            if (budget-- <= 0) break
+            val (v, depth) = queue.removeFirst()
+            if (depth > MAX_SCAN_DEPTH) continue
+            if (v !== decor && v.visibility != View.VISIBLE) continue
+            if (v !== decor) {
+                v.getLocationInWindow(loc)
+                val top = loc[1]
+                // 剪枝:整棵子树都在顶部区域下方,不再深入
+                if (depth >= 3 && top > topZone) continue
+                if (top in 0..topZone) {
+                    val simple = v.javaClass.simpleName
+                    if (simple in CANDIDATE_CLASSES &&
+                        v.height in minBarH..maxBarH &&
+                        (decor.width <= 0 || v.width > decor.width / 2)
+                    ) {
+                        candidates.add(v)
+                    }
+                    val text = when {
+                        v is TextView -> v.text?.toString()?.trim().orEmpty()
+                        else -> v.contentDescription?.toString()?.trim().orEmpty()
+                    }
+                    if (text in TOP_LABELS) hits.add(text to v)
+                    if (v is TextView) {
+                        val cd = v.contentDescription?.toString()?.trim().orEmpty()
+                        if (cd in TOP_LABELS && cd != text) hits.add(cd to v)
+                    }
                 }
             }
             if (v is ViewGroup) {
-                for (i in 0 until v.childCount) walk(v.getChildAt(i), depth + 1)
+                for (i in 0 until v.childCount) queue.add(v.getChildAt(i) to depth + 1)
             }
         }
-        walk(decor, 0)
-        val labels = hits.map { it.first }.toSet()
-        if (labels.size < 3 || "推荐" !in labels) {
-            KuLog.d(TAG, "顶部栏文案命中不足 $labels,本次不隐藏")
-            return null
-        }
-        // 共同祖先:所有命中文案的父链交集里最深的那个
-        var common: View? = hits.first().second
-        for ((_, tv) in hits.drop(1)) {
-            common = commonAncestor(common, tv) ?: return null
-        }
-        var target: View = common ?: return null
-        // 祖先链候选类名优先(侦察类名表:KGTingMainSwipeTabView 等)
-        var p: View? = target
-        while (p != null && p !== decor) {
-            val simple = p.javaClass.simpleName
-            if (simple in CANDIDATE_CLASSES && p.height in 1..maxBarH) {
-                target = p
-                break
+        var target: View?
+        if (candidates.isNotEmpty()) {
+            // Group 优先,其次更宽的(整栏而非单个 tab)
+            target = candidates.minWithOrNull(
+                compareBy<View> { CANDIDATE_CLASSES.indexOf(it.javaClass.simpleName) }
+                    .thenByDescending { it.width }
+            )
+            KuLog.d(TAG, "顶部栏类名直达命中 ${target?.javaClass?.name}")
+        } else {
+            val labels = hits.map { it.first }.toSet()
+            if (labels.size >= 3 && "推荐" in labels) {
+                var common: View? = hits.first().second
+                for ((_, tv) in hits.drop(1)) {
+                    common = commonAncestor(common, tv) ?: break
+                }
+                target = common
+            } else {
+                KuLog.d(TAG, "顶部栏定位失败 类名候选=0 文案命中=$labels,本次不隐藏")
+                dumpTopZoneOnce(decor, topZone)
+                return null
             }
-            p = p.parent as? View
         }
+        var t = target ?: return null
         // 有限上收:父容器高度仍在栏高量级才收,防误伤搜索框/内容
         val slack = dp(ctx, CLIMB_SLACK_DP)
         while (true) {
-            val parent = target.parent as? View ?: break
+            val parent = t.parent as? View ?: break
             if (parent === decor) break
             if (parent.height <= 0 || parent.height > maxBarH) break
-            if (parent.height > target.height + slack) break
+            if (parent.height > t.height + slack) break
             if (containsSearchHint(parent)) break
-            target = parent
+            t = parent
         }
-        if (target === decor || target.height > maxBarH) {
-            KuLog.d(TAG, "顶部栏候选高度异常 h=${target.height},放弃隐藏")
+        if (t === decor || t.height > maxBarH) {
+            KuLog.d(TAG, "顶部栏候选高度异常 h=${t.height},放弃隐藏")
             return null
         }
-        return target
+        return t
+    }
+
+    /**
+     * 定位失败诊断:DEBUG 开时 dump 顶部区域 view 树一次(每进程),
+     * 类名+文案+bounds,限 80 行,供下轮对顶部栏结构定位。
+     */
+    private fun dumpTopZoneOnce(decor: View, topZone: Int) {
+        if (!Prefs.get(Prefs.KEY_LOG_DEBUG) || dumpedTopOnce) return
+        dumpedTopOnce = true
+        var budget = MAX_SCAN_NODES
+        var lines = 0
+        val loc = IntArray(2)
+        val queue = ArrayDeque<Pair<View, Int>>()
+        queue.add(decor to 0)
+        while (queue.isNotEmpty() && lines < 80) {
+            if (budget-- <= 0) break
+            val (v, depth) = queue.removeFirst()
+            if (depth > MAX_SCAN_DEPTH) continue
+            v.getLocationInWindow(loc)
+            if (depth >= 3 && loc[1] > topZone) continue
+            if (v.height > 0 && loc[1] in 0..topZone) {
+                val text = if (v is TextView) v.text?.toString()?.take(20).orEmpty()
+                else v.contentDescription?.toString()?.take(20).orEmpty()
+                KuLog.d(
+                    TAG,
+                    "topdump ${"  ".repeat(depth)}${v.javaClass.name} " +
+                        "vis=${v.visibility} y=${loc[1]} w=${v.width} h=${v.height}" +
+                        if (text.isNotEmpty()) " text=$text" else ""
+                )
+                lines++
+            }
+            if (v is ViewGroup) {
+                for (i in 0 until v.childCount) queue.add(v.getChildAt(i) to depth + 1)
+            }
+        }
+        KuLog.d(TAG, "topdump 结束(限 80 行,每进程一次)")
     }
 
     private fun commonAncestor(a: View?, b: View): View? {

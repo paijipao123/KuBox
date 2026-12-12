@@ -45,6 +45,17 @@ import java.util.concurrent.atomic.AtomicInteger
  *    占位;「5.5折」类折扣气泡(会员 tab 角标/运营浮层)一并隐藏,
  *    扫描严格排除播放条子树,绝不误伤播放条。
  *
+ * v0.2.3 真机反馈修复(v0.2.2 胶囊悬到屏幕中部+大白块):
+ * v0.2.2 的锚点用「播放条顶到根底部的距离」算 bottomMargin,
+ * 背景层又按量到的播放条高反复改高,两者经 layout 回调互相
+ * 污染形成反馈环(真机日志:播放条高 196->432->784,胶囊被顶
+ * 到屏幕中间,白块即被撑到 784px 的 BottomBackgroundView)。
+ * 本版打破反馈环:播放条高度只认其自身 measuredHeight,隐藏
+ * 原底栏之前量一次锁定,带合理上限,后续只允许小幅修正且
+ * 总修正量有界,禁止单调爬升;背景层固定收至播放条
+ * LayoutParams 高度(真机 148px),一次到位、幂等,不再按
+ * 量测值反复改高;胶囊 bottomMargin = 锁定播放条高 + 间距。
+ *
  * 做法(镜像法):原底栏容器 GONE,模块自绘悬浮胶囊覆盖在
  * AdditionalLayout 底部偏上(播放条上方),条目文案从原 item 的
  * TextView 复制,点击转发原 item.performClick()。毛玻璃 = 半透明底
@@ -72,6 +83,17 @@ object GlassDock {
     private const val GAP_ABOVE_PLAYER_DP = 10
     /** 找不到播放条时的兜底 bottomMargin(dp)。 */
     private const val FALLBACK_BOTTOM_DP = 14
+    /**
+     * 播放条高度合理上限(dp,另受根高度 15% 约束取小):真机
+     * PlayingBarRootLayout measuredHeight=196px(density 3,约 65dp)。
+     * 量到超过上限必是被背景/占位污染的假值(v0.2.2 量到 784px),
+     * 直接忽略,绝不拿去算锚点或改背景高。
+     */
+    private const val MAX_PLAYER_HEIGHT_DP = 96
+    /** 播放条高度合理下限(dp):太小说明还没 layout 好,不锁定。 */
+    private const val MIN_PLAYER_HEIGHT_DP = 32
+    /** 锁定后允许的总修正幅度(dp):相对首次锁定值,防逐步爬升。 */
+    private const val MAX_ANCHOR_CORRECTION_DP = 12
 
     /** 折扣气泡文案(如「5.5折」):会员 tab 角标/运营浮层识别。 */
     private val DISCOUNT_REGEX = Regex("^\\d+(\\.\\d+)?折$")
@@ -92,6 +114,18 @@ object GlassDock {
     @Volatile private var bgView: View? = null
     @Volatile private var bgOriginalHeight: Int = ViewGroup.LayoutParams.WRAP_CONTENT
     @Volatile private var playerView: View? = null
+    /**
+     * 锁定的播放条高度(px,0=未锁定):隐藏原底栏之前量一次定住,
+     * 锚点与背景塌陷只认它,不再用会被 layout 污染的实时量测。
+     */
+    @Volatile private var lockedPlayerHeightPx: Int = 0
+    /** 首次锁定值,后续修正不得偏离它超过 MAX_ANCHOR_CORRECTION_DP。 */
+    @Volatile private var initialPlayerHeightPx: Int = 0
+    /** 锁定值对应的播放条实例,实例变了才允许重新锁定(仍受上限约束)。 */
+    @Volatile private var lockedPlayer: View? = null
+    /** BottomBackgroundView 固定目标高度(px,0=未定):定一次,幂等执行。 */
+    @Volatile private var bgTargetHeightPx: Int = 0
+    private val warnedBadMeasure = AtomicBoolean(false)
     @Volatile private var layoutListener: View.OnLayoutChangeListener? = null
     @Volatile private var listenerPlayer: View? = null
     @Volatile private var bgOriginalGravity: Int = Gravity.NO_GRAVITY
@@ -189,8 +223,12 @@ object GlassDock {
             root.addView(cap, lp)
             capsule = cap
             if (!rebuildItems(root)) return // rebuild 失败已 restore
-            hideOriginalBar(root, bar)
+            // 隐藏原底栏之前先找播放条并锁定其高度:隐藏动作会触发
+            // layout,之后量到的尺寸可能已被背景/占位污染(v0.2.2
+            // 反馈环),锁定值是锚点与背景塌陷的唯一依据。
             playerView = findPlayerView(root)
+            lockPlayerMetrics(root)
+            hideOriginalBar(root, bar)
             attachLayoutListeners(root)
             reposition(root)
             // 隐藏底栏后播放条会下移,等 layout 落定再校准一次(有界,仅一次)
@@ -224,11 +262,11 @@ object GlassDock {
                 KuLog.i(TAG, "底栏条目变化 $currentLabels -> $labels,重建胶囊")
                 if (!rebuildItems(root)) return
             }
+            if (playerView == null) playerView = findPlayerView(root)
+            // 已锁定则只做有界小幅修正;未锁定(挂载时没量到)在此补锁
+            lockPlayerMetrics(root)
             hideOriginalBar(root, bar)
-            if (playerView == null) {
-                playerView = findPlayerView(root)
-                attachLayoutListeners(root)
-            }
+            attachLayoutListeners(root)
             reposition(root)
         } catch (t: Throwable) {
             KuLog.e(TAG, "胶囊刷新异常(保持现状)", t)
@@ -321,9 +359,12 @@ object GlassDock {
 
     /**
      * BottomBackgroundView:AdditionalLayout 直属的底栏背景层。
-     * 原高度覆盖「播放条+底栏」区域,底栏隐藏后多出的部分就是
-     * 白块。把高度收至播放条实际高度(贴底锚定不变),播放条
-     * 背景不受影响。找不到播放条时先不动,等 refresh 再收。
+     * 原高度覆盖「播放条+底栏」区域(真机 376=播放区 148+底栏
+     * 228),底栏隐藏后多出的部分就是白块。固定收至锁定目标高度
+     * (播放条 LayoutParams 高,真机 148px),一次到位、幂等:
+     * 目标值定死后不再随量测变化,宿主若把高度改回去也只是
+     * 重新压回同一固定值,不会形成 v0.2.2 那种越改越大的反馈环。
+     * 目标未定(还没量到播放条)时先不动,等 refresh 补锁后再收。
      */
     private fun collapseBackground(root: ViewGroup) {
         val bg = bgView ?: findDirectChild(root) {
@@ -336,10 +377,14 @@ object GlassDock {
             bgOriginalGravity = (bg.layoutParams as? FrameLayout.LayoutParams)?.gravity
                 ?: Gravity.NO_GRAVITY
         }
-        val player = playerView ?: findPlayerView(root) ?: return
-        if (playerView == null) playerView = player
-        val target = player.height
+        if (bgTargetHeightPx <= 0) {
+            if (playerView == null) playerView = findPlayerView(root)
+            lockPlayerMetrics(root)
+        }
+        var target = bgTargetHeightPx
         if (target <= 0) return
+        // 原高本就更小则不放大,避免反向制造白块
+        if (bgOriginalHeight > 0 && bgOriginalHeight < target) target = bgOriginalHeight
         val lp = bg.layoutParams ?: return
         if (lp.height != target) {
             lp.height = target
@@ -348,7 +393,7 @@ object GlassDock {
                 lp.gravity = (lp.gravity and Gravity.HORIZONTAL_GRAVITY_MASK) or Gravity.BOTTOM
             }
             bg.layoutParams = lp
-            KuLog.d(TAG, "BottomBackgroundView 高度收至播放条高 ${target}px(原 $bgOriginalHeight)")
+            KuLog.d(TAG, "BottomBackgroundView 高度固定收至 ${target}px(原 $bgOriginalHeight)")
         }
     }
 
@@ -457,49 +502,84 @@ object GlassDock {
     }
 
     /**
-     * 胶囊锚点:bottomMargin = 播放条顶部到根底部的距离 + 间距,
-     * 即胶囊底边悬在播放条上方 GAP 处。播放条隐藏/高度变化时由
-     * layout 监听跟随;找不到播放条退回固定小边距。
+     * 锁定播放条指标(锚点与背景塌陷的唯一量测入口):
+     * - 只认播放条自身的 measuredHeight(退回 height),绝不用
+     *   「播放条顶到根底距离」这类会被背景/占位污染的量;
+     * - 合理区间 [MIN, min(MAX_DP, 根高 15%)],区间外视为量错
+     *   直接忽略(v0.2.2 反馈环量到的 432/784px 在此被挡下);
+     * - 首次量到合理值即锁定;后续只允许相对首次值 ±12dp 内的
+     *   小幅修正,总修正量有界,禁止逐步单调爬升;
+     * - 背景层固定目标高度在此一并定死:优先播放条
+     *   LayoutParams 高(真机 148px),不合理则用锁定高度。
+     */
+    private fun lockPlayerMetrics(root: ViewGroup) {
+        val player = playerView ?: return
+        if (lockedPlayer !== player) {
+            // 播放条实例换了(如切到 CompactPlayingBarView):允许
+            // 重新锁定,但仍受同一上限约束,最坏也只是贴底悬浮
+            lockedPlayer = player
+            lockedPlayerHeightPx = 0
+            initialPlayerHeightPx = 0
+            bgTargetHeightPx = 0
+        }
+        val ctx = root.context
+        val minPx = dp(ctx, MIN_PLAYER_HEIGHT_DP)
+        var capPx = dp(ctx, MAX_PLAYER_HEIGHT_DP)
+        if (root.height > 0) capPx = minOf(capPx, root.height * 15 / 100)
+        if (capPx < minPx) capPx = minPx
+        val measured = player.measuredHeight.takeIf { it > 0 } ?: player.height
+        if (measured in minPx..capPx) {
+            if (lockedPlayerHeightPx <= 0) {
+                lockedPlayerHeightPx = measured
+                initialPlayerHeightPx = measured
+                KuLog.i(TAG, "播放条高度锁定 ${measured}px(上限 ${capPx}px)")
+            } else {
+                val slack = dp(ctx, MAX_ANCHOR_CORRECTION_DP)
+                val corrected = measured.coerceIn(
+                    initialPlayerHeightPx - slack,
+                    initialPlayerHeightPx + slack
+                )
+                if (corrected != lockedPlayerHeightPx) {
+                    lockedPlayerHeightPx = corrected
+                    KuLog.d(TAG, "播放条锁定高度小幅修正为 ${corrected}px")
+                }
+            }
+        } else if (measured > capPx && warnedBadMeasure.compareAndSet(false, true)) {
+            KuLog.w(
+                TAG,
+                "播放条量测 ${measured}px 超上限 ${capPx}px,视为污染忽略" +
+                    "(锁定值=${lockedPlayerHeightPx}px)"
+            )
+        }
+        if (bgTargetHeightPx <= 0 && lockedPlayerHeightPx > 0) {
+            val lpH = player.layoutParams?.height ?: -1
+            bgTargetHeightPx = if (lpH in minPx..capPx) lpH else lockedPlayerHeightPx
+            KuLog.d(TAG, "BottomBackgroundView 固定目标高度 ${bgTargetHeightPx}px")
+        }
+    }
+
+    /**
+     * 胶囊锚点:bottomMargin = 锁定播放条高 + 间距,即胶囊底边
+     * 悬在贴底的播放条上方 GAP 处。锁定值有界且基本不动,
+     * layout 回调反复进来也只是零操作,不会再被顶到屏幕中部。
+     * 未锁定(没量到播放条)时退回固定小边距,等 refresh 补锁。
      */
     private fun reposition(root: ViewGroup) {
         val cap = capsule ?: return
         val lp = cap.layoutParams as? FrameLayout.LayoutParams ?: return
-        val player = playerView?.takeIf { it.visibility == View.VISIBLE && it.height > 0 }
-        val margin = if (player != null && root.height > 0) {
-            val playerTopInRoot = topInRoot(player, root)
-            if (playerTopInRoot in 0..root.height) {
-                (root.height - playerTopInRoot) + dp(root.context, GAP_ABOVE_PLAYER_DP)
-            } else {
-                player.height + dp(root.context, GAP_ABOVE_PLAYER_DP)
-            }
-        } else if (player != null) {
-            player.height + dp(root.context, GAP_ABOVE_PLAYER_DP)
+        lockPlayerMetrics(root)
+        val margin = if (lockedPlayerHeightPx > 0) {
+            lockedPlayerHeightPx + dp(root.context, GAP_ABOVE_PLAYER_DP)
         } else {
             dp(root.context, FALLBACK_BOTTOM_DP)
         }
         if (kotlin.math.abs(lp.bottomMargin - margin) > 1) {
             lp.bottomMargin = margin
             cap.layoutParams = lp
-            KuLog.d(TAG, "胶囊锚点 bottomMargin=${margin}px(播放条高=${player?.height})")
+            KuLog.d(TAG, "胶囊锚点 bottomMargin=${margin}px(锁定播放条高=${lockedPlayerHeightPx}px)")
         }
-        // 背景层高度随播放条走(播放条高度可能晚于挂载才定下来)
+        // 背景层压回固定目标高度(幂等,无变化零操作)
         collapseBackground(root)
-    }
-
-    /** view 顶部在 root 坐标系中的 y(沿父链累加 top,断链用屏幕坐标兜底)。 */
-    private fun topInRoot(v: View, root: ViewGroup): Int {
-        var y = v.top
-        var p = v.parent as? View
-        while (p != null && p !== root) {
-            y += p.top
-            p = p.parent as? View
-        }
-        if (p === root) return y
-        val locV = IntArray(2)
-        val locR = IntArray(2)
-        v.getLocationOnScreen(locV)
-        root.getLocationOnScreen(locR)
-        return locV[1] - locR[1]
     }
 
     /**
@@ -784,6 +864,10 @@ object GlassDock {
         hiddenViews.clear()
         bgView = null
         playerView = null
+        lockedPlayerHeightPx = 0
+        initialPlayerHeightPx = 0
+        lockedPlayer = null
+        bgTargetHeightPx = 0
         layoutListener = null
         listenerPlayer = null
         capsule = null

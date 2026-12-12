@@ -1,7 +1,17 @@
 package simple.hook.kubox.core
 
 import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
+import android.graphics.LinearGradient
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.RectF
+import android.graphics.Shader
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Handler
 import android.os.Looper
@@ -56,12 +66,21 @@ import java.util.concurrent.atomic.AtomicInteger
  * LayoutParams 高度(真机 148px),一次到位、幂等,不再按
  * 量测值反复改高;胶囊 bottomMargin = 锁定播放条高 + 间距。
  *
- * 做法(镜像法):原底栏容器 GONE,模块自绘悬浮胶囊覆盖在
- * AdditionalLayout 底部偏上(播放条上方),条目文案从原 item 的
- * TextView 复制,点击转发原 item.performClick()。毛玻璃 = 半透明底
- * + 高光描边 + 圆角 + 阴影近似;动态背景模糊/折射留第二期。
+ * 做法(镜像法):原底栏容器 GONE,模块自绘悬浮胶囊,条目文案从
+ * 原 item 的 TextView 复制,点击转发原 item.performClick()。
  * 任何一步失败都恢复原底栏(fail-soft 底线:识别不到就安静放弃,
  * 绝不影响酷狗正常使用)。
+ *
+ * v0.2.4 用户四点需求(前三点在此文件,第四点顶部栏见 TopTabHook):
+ * 1. 胶囊与播放条互换位置:胶囊贴底悬浮(bottomMargin 12dp),
+ *    播放条与背景层用固定 translationY 上移一整个胶囊区高度
+ *    (常量 dp,不量测、不改 layout,无反馈环);restore 还原 0。
+ * 2. 按钮放大:条目大号文字药丸,最小 96x56dp,字号 16。
+ * 3. 真液态玻璃:LiquidGlassDrawable 自绘——背景实时采样
+ *    (root.draw 时临时隐藏胶囊,1/8 降采样截胶囊后方区域,
+ *    节流刷新且耗时自适应停用)+ 高饱和透光 + 顶部镜面高光
+ *    渐变 + 边缘亮描边 + 底部内阴影;采样失败降级为半透明
+ *    玻璃渐变,绝不卡死。
  */
 object GlassDock {
 
@@ -79,10 +98,26 @@ object GlassDock {
     private const val MAX_SCAN_NODES = 300
     /** DEBUG dump 行数上限。 */
     private const val MAX_DUMP_LINES = 60
-    /** 胶囊与播放条之间的间距(dp)。 */
-    private const val GAP_ABOVE_PLAYER_DP = 10
-    /** 找不到播放条时的兜底 bottomMargin(dp)。 */
-    private const val FALLBACK_BOTTOM_DP = 14
+    /** 胶囊贴底安全间距(dp,v0.2.4 互换位置后胶囊在最底部)。 */
+    private const val CAPSULE_BOTTOM_DP = 12
+    /** 胶囊条目最小高度(dp,v0.2.4 放大按钮)。 */
+    private const val ITEM_MIN_HEIGHT_DP = 56
+    /** 胶囊上下内边距(dp)。 */
+    private const val CAPSULE_PAD_V_DP = 6
+    /** 胶囊与上移后播放条之间的间距(dp)。 */
+    private const val GAP_BELOW_PLAYER_DP = 8
+    /**
+     * 播放条上移量(dp):胶囊总高(56+6*2=68)+贴底间距+间隙。
+     * 纯常量,不参与量测/layout,杜绝 v0.2.2 式反馈环。
+     */
+    private const val PLAYER_SHIFT_DP =
+        ITEM_MIN_HEIGHT_DP + CAPSULE_PAD_V_DP * 2 + CAPSULE_BOTTOM_DP + GAP_BELOW_PLAYER_DP
+    /** 背景采样周期(ms):节流刷新液态玻璃后方内容。 */
+    private const val CAPTURE_INTERVAL_MS = 1_500L
+    /** 背景采样降采样倍数:截 1/8 尺寸,放大绘制即模糊。 */
+    private const val CAPTURE_DOWNSCALE = 8
+    /** 单次采样耗时上限(ms):连续超限则停用周期采样,只在刷新时采。 */
+    private const val CAPTURE_SLOW_MS = 60L
     /**
      * 播放条高度合理上限(dp,另受根高度 15% 约束取小):真机
      * PlayingBarRootLayout measuredHeight=196px(density 3,约 65dp)。
@@ -129,6 +164,13 @@ object GlassDock {
     @Volatile private var layoutListener: View.OnLayoutChangeListener? = null
     @Volatile private var listenerPlayer: View? = null
     @Volatile private var bgOriginalGravity: Int = Gravity.NO_GRAVITY
+
+    /** 液态玻璃背景 drawable(胶囊 background),采样结果喂给它。 */
+    @Volatile private var glassDrawable: LiquidGlassDrawable? = null
+    /** 周期采样是否停用(采样太慢时自适应关掉,只留刷新时采样)。 */
+    @Volatile private var periodicCaptureOff = false
+    @Volatile private var slowCaptureCount = 0
+    @Volatile private var captureScheduled = false
 
     private val attempts = AtomicInteger(0)
     private val gaveUp = AtomicBoolean(false)
@@ -218,7 +260,7 @@ object GlassDock {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply {
                 gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-                bottomMargin = dp(ctx, FALLBACK_BOTTOM_DP)
+                bottomMargin = dp(ctx, CAPSULE_BOTTOM_DP)
             }
             root.addView(cap, lp)
             capsule = cap
@@ -232,9 +274,10 @@ object GlassDock {
             attachLayoutListeners(root)
             reposition(root)
             // 隐藏底栏后播放条会下移,等 layout 落定再校准一次(有界,仅一次)
-            cap.post { enforceHidden(); reposition(root) }
+            cap.post { enforceHidden(); reposition(root); captureBackdrop(root) }
             cap.postDelayed({ enforceHidden(); reposition(root) }, 600)
             cap.postDelayed({ enforceHidden(); reposition(root) }, 1500)
+            schedulePeriodicCapture(root)
             KuLog.i(
                 TAG,
                 "悬浮胶囊已挂载,条目 ${itemViews.size} 个 ${currentLabels}," +
@@ -268,6 +311,9 @@ object GlassDock {
             hideOriginalBar(root, bar)
             attachLayoutListeners(root)
             reposition(root)
+            // 切 tab/焦点变化后内容变了,刷新一次玻璃背景采样
+            captureBackdrop(root)
+            schedulePeriodicCapture(root)
         } catch (t: Throwable) {
             KuLog.e(TAG, "胶囊刷新异常(保持现状)", t)
         }
@@ -559,27 +605,95 @@ object GlassDock {
     }
 
     /**
-     * 胶囊锚点:bottomMargin = 锁定播放条高 + 间距,即胶囊底边
-     * 悬在贴底的播放条上方 GAP 处。锁定值有界且基本不动,
-     * layout 回调反复进来也只是零操作,不会再被顶到屏幕中部。
-     * 未锁定(没量到播放条)时退回固定小边距,等 refresh 补锁。
+     * 互换位置后的锚点(v0.2.4):胶囊贴底悬浮(bottomMargin 固定
+     * 12dp),播放条与背景层用固定 translationY 上移一整个胶囊区
+     * (PLAYER_SHIFT_DP 常量)。translationY 只影响绘制/触摸,
+     * 不改 layout、不参与量测,layout 回调反复进来只是幂等
+     * 零操作,不会重演 v0.2.2 反馈环。播放条高度锁定逻辑保留,
+     * 仍供背景层固定塌陷使用。
      */
     private fun reposition(root: ViewGroup) {
         val cap = capsule ?: return
         val lp = cap.layoutParams as? FrameLayout.LayoutParams ?: return
         lockPlayerMetrics(root)
-        val margin = if (lockedPlayerHeightPx > 0) {
-            lockedPlayerHeightPx + dp(root.context, GAP_ABOVE_PLAYER_DP)
-        } else {
-            dp(root.context, FALLBACK_BOTTOM_DP)
-        }
+        val margin = dp(root.context, CAPSULE_BOTTOM_DP)
         if (kotlin.math.abs(lp.bottomMargin - margin) > 1) {
             lp.bottomMargin = margin
             cap.layoutParams = lp
-            KuLog.d(TAG, "胶囊锚点 bottomMargin=${margin}px(锁定播放条高=${lockedPlayerHeightPx}px)")
+            KuLog.d(TAG, "胶囊锚点 bottomMargin=${margin}px(贴底)")
         }
+        val shift = -dp(root.context, PLAYER_SHIFT_DP).toFloat()
+        playerView?.let { if (it.translationY != shift) it.translationY = shift }
+        bgView?.let { if (it.translationY != shift) it.translationY = shift }
         // 背景层压回固定目标高度(幂等,无变化零操作)
         collapseBackground(root)
+        // collapseBackground 可能刚找到 bgView,补上上移
+        bgView?.let { if (it.translationY != shift) it.translationY = shift }
+    }
+
+    // ---------- 液态玻璃背景采样 ----------
+
+    /**
+     * 周期采样:胶囊挂载期间每 CAPTURE_INTERVAL_MS 刷新一次后方
+     * 内容(滚动后玻璃不至于一直是旧画面)。有界:单任务链、
+     * 胶囊卸载即停、采样连续太慢自适应停用周期部分。
+     */
+    private fun schedulePeriodicCapture(root: ViewGroup) {
+        if (periodicCaptureOff) return
+        synchronized(this) {
+            if (captureScheduled) return
+            captureScheduled = true
+        }
+        mainHandler.postDelayed({
+            synchronized(this) { captureScheduled = false }
+            if (capsule == null || attachedRoot !== root || periodicCaptureOff) return@postDelayed
+            captureBackdrop(root)
+            schedulePeriodicCapture(root)
+        }, CAPTURE_INTERVAL_MS)
+    }
+
+    /**
+     * 采样胶囊后方内容:临时隐藏胶囊,把 root 按 1/8 降采样画进
+     * 小 bitmap(只取胶囊区域),喂给 LiquidGlassDrawable 放大绘制
+     * 即得模糊+透光。失败/异常只降级为无采样玻璃渐变,不影响使用。
+     * 耗时自适应:连续两次超 CAPTURE_SLOW_MS 就停周期采样。
+     */
+    private fun captureBackdrop(root: ViewGroup) {
+        val cap = capsule ?: return
+        val glass = glassDrawable ?: return
+        if (!cap.isShown || cap.width <= 0 || cap.height <= 0) return
+        if (root.width <= 0 || root.height <= 0) return
+        val startMs = System.currentTimeMillis()
+        try {
+            val bw = (cap.width / CAPTURE_DOWNSCALE).coerceAtLeast(1)
+            val bh = (cap.height / CAPTURE_DOWNSCALE).coerceAtLeast(1)
+            val bmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(bmp)
+            val scale = 1f / CAPTURE_DOWNSCALE
+            canvas.scale(scale, scale)
+            canvas.translate(-cap.left.toFloat(), -cap.top.toFloat())
+            val prevVisibility = cap.visibility
+            cap.visibility = View.INVISIBLE
+            try {
+                root.draw(canvas)
+            } finally {
+                cap.visibility = prevVisibility
+            }
+            glass.setBackdrop(bmp)
+        } catch (t: Throwable) {
+            KuLog.d(TAG, "玻璃背景采样失败,降级渐变玻璃: ${t.javaClass.simpleName}")
+            return
+        }
+        val cost = System.currentTimeMillis() - startMs
+        if (cost > CAPTURE_SLOW_MS) {
+            slowCaptureCount++
+            if (slowCaptureCount >= 2 && !periodicCaptureOff) {
+                periodicCaptureOff = true
+                KuLog.w(TAG, "背景采样耗时 ${cost}ms 过高,停用周期采样(仅刷新时采样)")
+            }
+        } else {
+            slowCaptureCount = 0
+        }
     }
 
     /**
@@ -732,23 +846,141 @@ object GlassDock {
     }
 
     private fun buildCapsule(ctx: Context): LinearLayout {
+        val glass = LiquidGlassDrawable(ctx.resources.displayMetrics.density)
+        glassDrawable = glass
         val cap = LinearLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             tag = CAPSULE_TAG
-            val padH = dp(ctx, 10)
-            val padV = dp(ctx, 8)
+            val padH = dp(ctx, 8)
+            val padV = dp(ctx, CAPSULE_PAD_V_DP)
             setPadding(padH, padV, padH, padV)
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = dp(ctx, 28).toFloat()
-                // 毛玻璃近似:半透明白 + 高光描边(动态模糊第二期)
-                setColor(Color.argb(165, 248, 248, 250))
-                setStroke(dp(ctx, 1), Color.argb(110, 255, 255, 255))
-            }
-            elevation = dp(ctx, 10).toFloat()
+            // 液态玻璃自绘:背景采样模糊+透光+镜面高光+边缘亮边
+            background = glass
+            elevation = dp(ctx, 14).toFloat()
         }
         return cap
+    }
+
+    /**
+     * iOS Liquid Glass 观感自绘 drawable:
+     * - 底层:后方内容采样 bitmap 放大绘制(降采样即模糊),
+     *   叠高饱和+微亮 ColorMatrix,透光不发灰;
+     * - 中层:白色透光渐变(上亮下透)+ 顶部镜面高光带;
+     * - 边缘:一圈亮描边 + 内侧细高光,模拟玻璃折射边;
+     * - 底部:淡淡内阴影,给厚度感。
+     * 无采样时降级为半透明玻璃渐变,观感仍在。
+     */
+    class LiquidGlassDrawable(private val density: Float) : Drawable() {
+
+        @Volatile private var backdrop: Bitmap? = null
+        private val path = Path()
+        private val rect = RectF()
+        private val clipPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val backdropPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            isFilterBitmap = true
+            colorFilter = ColorMatrixColorFilter(
+                ColorMatrix().apply { setSaturation(1.65f) }
+            )
+        }
+        private val tintPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val specularPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+        }
+
+        fun setBackdrop(bmp: Bitmap) {
+            val old = backdrop
+            backdrop = bmp
+            if (old != null && old !== bmp && !old.isRecycled) old.recycle()
+            invalidateSelf()
+        }
+
+        override fun draw(canvas: Canvas) {
+            val b = bounds
+            if (b.width() <= 0 || b.height() <= 0) return
+            val inset = density * 0.75f
+            rect.set(
+                b.left + inset, b.top + inset,
+                b.right - inset, b.bottom - inset
+            )
+            val radius = rect.height() / 2f
+            path.reset()
+            path.addRoundRect(rect, radius, radius, Path.Direction.CW)
+
+            canvas.save()
+            canvas.clipPath(path)
+            // 底层:采样背景(略放大 1.15 倍模拟边缘折射位移)
+            val bmp = backdrop
+            if (bmp != null && !bmp.isRecycled) {
+                val growX = rect.width() * 0.075f
+                val growY = rect.height() * 0.15f
+                val dst = RectF(
+                    rect.left - growX, rect.top - growY,
+                    rect.right + growX, rect.bottom + growY
+                )
+                canvas.drawBitmap(bmp, null, dst, backdropPaint)
+            } else {
+                clipPaint.color = Color.argb(150, 245, 247, 250)
+                canvas.drawRect(rect, clipPaint)
+            }
+            // 透光渐变:上部更亮,下部更透
+            tintPaint.shader = LinearGradient(
+                rect.left, rect.top, rect.left, rect.bottom,
+                Color.argb(96, 255, 255, 255),
+                Color.argb(38, 255, 255, 255),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawRect(rect, tintPaint)
+            // 顶部镜面高光带
+            specularPaint.shader = LinearGradient(
+                rect.left, rect.top, rect.left, rect.top + rect.height() * 0.55f,
+                Color.argb(130, 255, 255, 255),
+                Color.argb(0, 255, 255, 255),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawRect(rect, specularPaint)
+            // 底部内阴影
+            shadowPaint.shader = LinearGradient(
+                rect.left, rect.bottom - rect.height() * 0.45f,
+                rect.left, rect.bottom,
+                Color.argb(0, 30, 40, 60),
+                Color.argb(36, 30, 40, 60),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawRect(rect, shadowPaint)
+            canvas.restore()
+
+            // 边缘亮描边(折射边)+ 内侧细高光
+            strokePaint.strokeWidth = density * 1.1f
+            strokePaint.shader = LinearGradient(
+                rect.left, rect.top, rect.left, rect.bottom,
+                Color.argb(210, 255, 255, 255),
+                Color.argb(90, 255, 255, 255),
+                Shader.TileMode.CLAMP
+            )
+            canvas.drawRoundRect(rect, radius, radius, strokePaint)
+            val inner = RectF(rect).apply {
+                val i = density * 1.6f
+                left += i; top += i; right -= i; bottom -= i
+            }
+            strokePaint.strokeWidth = density * 0.6f
+            strokePaint.shader = null
+            strokePaint.color = Color.argb(70, 255, 255, 255)
+            canvas.drawRoundRect(inner, radius, radius, strokePaint)
+        }
+
+        override fun setAlpha(alpha: Int) {
+            // 固定透光配方,不响应外部 alpha
+        }
+
+        override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) {
+            // 不响应外部滤镜
+        }
+
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
     }
 
     /** 返回是否成功;失败已 restore,调用方不要再隐藏原底栏。 */
@@ -770,9 +1002,12 @@ object GlassDock {
         items.forEachIndexed { pos, (item, label, _) ->
             val tv = TextView(ctx).apply {
                 text = label
-                textSize = 13f
+                // v0.2.4 放大按钮:大号文字药丸,触摸区 56dp 高量级
+                textSize = 16f
                 gravity = Gravity.CENTER
-                setPadding(dp(ctx, 14), dp(ctx, 7), dp(ctx, 14), dp(ctx, 7))
+                minimumWidth = dp(ctx, 96)
+                minimumHeight = dp(ctx, ITEM_MIN_HEIGHT_DP)
+                setPadding(dp(ctx, 24), dp(ctx, 14), dp(ctx, 24), dp(ctx, 14))
                 setOnClickListener {
                     try {
                         item.performClick()
@@ -827,10 +1062,17 @@ object GlassDock {
             val tv = cap.getChildAt(i) as? TextView ?: continue
             if (i == pos) {
                 tv.setTextColor(Color.rgb(0, 122, 255))
-                tv.background = GradientDrawable().apply {
+                // 选中药丸同样玻璃质感:透光渐变 + 亮描边
+                tv.background = GradientDrawable(
+                    GradientDrawable.Orientation.TOP_BOTTOM,
+                    intArrayOf(
+                        Color.argb(120, 140, 200, 255),
+                        Color.argb(70, 0, 122, 255)
+                    )
+                ).apply {
                     shape = GradientDrawable.RECTANGLE
-                    cornerRadius = dp(tv.context, 18).toFloat()
-                    setColor(Color.argb(70, 0, 122, 255))
+                    cornerRadius = dp(tv.context, 28).toFloat()
+                    setStroke(dp(tv.context, 1), Color.argb(160, 255, 255, 255))
                 }
             } else {
                 tv.setTextColor(Color.rgb(60, 60, 67))
@@ -851,12 +1093,16 @@ object GlassDock {
                 it.alpha = 1f
             }
             bgView?.let { bg ->
+                bg.translationY = 0f
                 bg.layoutParams?.let { lp ->
                     lp.height = bgOriginalHeight
                     if (lp is FrameLayout.LayoutParams) lp.gravity = bgOriginalGravity
                     bg.layoutParams = lp
                 }
             }
+            // 还原播放条上移(v0.2.4 互换位置)
+            playerView?.translationY = 0f
+            glassDrawable = null
             (capsule?.parent as? ViewGroup)?.removeView(capsule)
         } catch (t: Throwable) {
             KuLog.e(TAG, "恢复原底栏异常", t)

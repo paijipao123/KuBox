@@ -29,6 +29,7 @@ object Prefs {
     const val KEY_HIDE_VIP_TAB = "hide_vip_tab"             // 隐藏会员专区 tab,默认开
     const val KEY_HIDE_SHORTPLAY_TAB = "hide_shortplay_tab" // 隐藏视频 tab,默认开
     const val KEY_GLASS_DOCK = "glass_dock"                 // 悬浮玻璃底栏,默认关(高风险项)
+    const val KEY_HIDE_TOP_TAB = "hide_top_tab"             // 隐藏首页顶部 tab 栏,默认开
     const val KEY_THEME_ENABLED = "theme_enabled"           // 自定义主题(本期占位),默认关
     const val KEY_LOG_ENABLED = "log_enabled"               // 内置日志总开关,默认开
     const val KEY_LOG_DEBUG = "log_debug"                   // DEBUG 级,默认关
@@ -39,6 +40,7 @@ object Prefs {
         KEY_HIDE_VIP_TAB to true,
         KEY_HIDE_SHORTPLAY_TAB to true,
         KEY_GLASS_DOCK to false,
+        KEY_HIDE_TOP_TAB to true,
         KEY_THEME_ENABLED to false,
         KEY_LOG_ENABLED to true,
         KEY_LOG_DEBUG to false

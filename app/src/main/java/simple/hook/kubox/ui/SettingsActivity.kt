@@ -31,7 +31,8 @@ class SettingsActivity : Activity() {
         Item(Prefs.KEY_BLOCK_ERLOU, "屏蔽首页二楼", "听页下拉二楼(金币/任务聚合),默认关,按需开"),
         Item(Prefs.KEY_HIDE_VIP_TAB, "隐藏「会员专区」tab", "只隐藏底栏入口,不影响 SVIP 权益"),
         Item(Prefs.KEY_HIDE_SHORTPLAY_TAB, "隐藏「视频」tab", "只隐藏底栏入口"),
-        Item(Prefs.KEY_GLASS_DOCK, "悬浮胶囊毛玻璃底栏", "第一期:悬浮胶囊覆盖原底栏,改后需重启酷狗"),
+        Item(Prefs.KEY_GLASS_DOCK, "悬浮胶囊液态玻璃底栏", "胶囊贴底、播放条上移,改后需重启酷狗"),
+        Item(Prefs.KEY_HIDE_TOP_TAB, "隐藏首页顶部 tab 栏", "刷歌/推荐/乐库/AI唱那一栏,关掉恢复显示"),
         Item(Prefs.KEY_THEME_ENABLED, "自定义主题美化", "第一期占位框架,覆盖逻辑后续版本"),
         Item(Prefs.KEY_LOG_ENABLED, "内置日志", "写到酷狗目录 KuBox/logs,不依赖 LSPosed 导出"),
         Item(Prefs.KEY_LOG_DEBUG, "DEBUG 日志", "更详细的定位/命中记录,默认关")

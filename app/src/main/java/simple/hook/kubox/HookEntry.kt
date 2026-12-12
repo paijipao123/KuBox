@@ -13,6 +13,7 @@ import simple.hook.kubox.core.HookUtil
 import simple.hook.kubox.core.KuLog
 import simple.hook.kubox.core.Prefs
 import simple.hook.kubox.core.ThemeHook
+import simple.hook.kubox.core.TopTabHook
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -82,6 +83,7 @@ class HookEntry : XposedModule() {
             runFeature("BottomTab") { BottomTabHook.install(cl) }
             runFeature("Erlou") { ErlouHook.install(cl) }
             runFeature("GlassDock") { GlassDock.install(cl) }
+            runFeature("TopTab") { TopTabHook.install(cl) }
             runFeature("Theme") { ThemeHook.install(cl) }
             KuLog.i("HookEntry", "KuBox 初始化完成")
         } catch (t: Throwable) {

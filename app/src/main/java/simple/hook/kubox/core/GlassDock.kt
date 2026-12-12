@@ -127,6 +127,16 @@ import java.util.concurrent.atomic.AtomicInteger
  * 折射弯折+轻微色散;边缘白色高光随时间沿轮廓缓慢漂移
  * (time uniform,约 25fps 有界刷新,二级页/不可见停);表面
  * 极淡环境色映射(采样平均色),浅 tint+亮度下限保留不黑坨。
+ *
+ * v0.2.9 真机大修(用户「这踏马又是啥阴间」):胶囊又大又灰
+ * 又不透明。根因:captureBackdrop 在 scale+translate 后
+ * clipRect(0,0,胶囊宽,高),clip 区域被变换到画布外,采样图
+ * 基本是空的(透明黑),shader 再叠亮度下限 0.72 就成了灰坨。
+ * 本版 clip 改用 root 坐标系的胶囊矩形;去掉亮度下限、tint
+ * 混入大幅降低,中间真通透;胶囊总高收至约 54dp;elevation
+ * 大幅降低消除侧边灰色投影带;二级页改轮询 FragmentStackView
+ * 栈顶判断(onFragmentPause 在压栈式二级页不触发);歌名全
+ * 面关跑马灯+去重;续播提示条按文案「上次播放到」避让。
  */
 object GlassDock {
 
@@ -147,13 +157,13 @@ object GlassDock {
     /** 胶囊贴底安全间距(dp,v0.2.4 互换位置后胶囊在最底部)。 */
     private const val CAPSULE_BOTTOM_DP = 12
     /** 胶囊条目最小高度(dp,v0.2.5 收细长,触摸区仍够大)。 */
-    private const val ITEM_MIN_HEIGHT_DP = 50
+    private const val ITEM_MIN_HEIGHT_DP = 44
     /** 胶囊上下内边距(dp),胶囊总高约 60dp。 */
     private const val CAPSULE_PAD_V_DP = 5
     /** 胶囊与上移后播放条之间的间距(dp)。 */
     private const val GAP_BELOW_PLAYER_DP = 8
     /**
-     * 播放条上移量(dp):胶囊总高(50+5*2=60)+贴底间距+间隙。
+     * 播放条上移量(dp):胶囊总高(44+5*2=54)+贴底间距+间隙。
      * 纯常量,不参与量测/layout,杜绝 v0.2.2 式反馈环。
      */
     private const val PLAYER_SHIFT_DP =
@@ -246,6 +256,15 @@ object GlassDock {
     @Volatile private var captureScheduled = false
     /** 随动高光刷新链是否已排(v0.2.8),防重复排任务。 */
     @Volatile private var highlightScheduled = false
+    /** 玻璃模式日志只打一次(AGSL/降级+采样是否成功)。 */
+    private val loggedGlassMode = AtomicBoolean(false)
+    /** 二级页轮询节流时间戳。 */
+    @Volatile private var lastPageCheckMs = 0L
+    /** 续播提示条 view(主 tab 页避让胶囊,二级页放行)。 */
+    private val resumeViews = mutableListOf<View>()
+    /** 被去重隐藏的重复歌名 TextView,restore 还原。 */
+    private val hiddenDupTitles = mutableListOf<TextView>()
+    private val savedMarqueeRepeat = mutableListOf<Pair<TextView, Int>>()
 
     /** 当前是否主 tab 页(v0.2.6):二级页藏胶囊、播放条贴底。 */
     @Volatile private var mainPageVisible = true
@@ -307,6 +326,11 @@ object GlassDock {
         mainPageVisible = visible
         val cap = capsule ?: return
         cap.visibility = if (visible) View.VISIBLE else View.GONE
+        // 续播提示条只在主 tab 页避让胶囊,二级页放行
+        resumeViews.forEach {
+            it.visibility = if (visible) View.GONE else View.VISIBLE
+            it.alpha = if (visible) 0f else 1f
+        }
         // 歌词浮动层只在主 tab 页避让胶囊,二级页放行
         hiddenViews.filter {
             it.javaClass.name.contains("PlayerLyricFloatingButtonLayout") ||
@@ -419,6 +443,7 @@ object GlassDock {
     private fun refreshMounted(root: ViewGroup) {
         try {
             if (capsule == null || attachedRoot !== root) return
+            checkMainPage(root)
             val bar = originalBar ?: return
             val labels = filteredItems(bar).map { it.second }
             if (labels.isNotEmpty() && labels != currentLabels) {
@@ -502,6 +527,95 @@ object GlassDock {
         enforceHidden()
         collapseBackground(root)
         hidePromoBubbles(root)
+        hideResumeBar(root)
+    }
+
+    /**
+     * 续播提示条「上次播放到这首歌:…」(v0.2.9 真身确认,不是
+     * 歌词浮层):主 tab 页与胶囊/播放条重叠时隐藏避让,二级页
+     * 放行。可能挂在 AdditionalLayout 之外,从 rootView 有界
+     * BFS 按文案定位,向上收至文案不多的祖先,不误伤播放条。
+     */
+    private fun hideResumeBar(root: ViewGroup) {
+        if (!mainPageVisible) return
+        val decor = root.rootView ?: root
+        var budget = 2500
+        val queue = ArrayDeque<Pair<View, Int>>()
+        queue.add(decor to 0)
+        while (queue.isNotEmpty() && budget-- > 0) {
+            val (v, depth) = queue.removeFirst()
+            if (depth > 14 || v === capsule) continue
+            if (v is TextView) {
+                val text = v.text?.toString().orEmpty()
+                if (text.contains("上次播放到")) {
+                    var target: View = v
+                    var p = v.parent as? ViewGroup
+                    while (p != null && p !== decor && subtreeTextCount(p) <= 3 &&
+                        !containsTabOrPlayer(p)
+                    ) {
+                        target = p
+                        p = p.parent as? ViewGroup
+                    }
+                    if (!resumeViews.contains(target)) {
+                        resumeViews.add(target)
+                        KuLog.i(TAG, "隐藏续播提示条避让胶囊: ${target.javaClass.simpleName}")
+                    }
+                    hideView(target)
+                    return
+                }
+            }
+            if (v is ViewGroup) {
+                for (i in 0 until v.childCount) queue.add(v.getChildAt(i) to depth + 1)
+            }
+        }
+    }
+
+    /**
+     * 二级页判断(v0.2.9):onFragmentPause 在压栈式二级页(如
+     * 我喜欢列表,FragmentStackView 压新页、主 Fragment 不
+     * pause)不触发,胶囊照样压在播放条上。改轮询视图栈:
+     * 沿父链找 FragmentStackView,若其最上层可见全屏子 view
+     * 不是含 AdditionalLayout 的那一支,即二级页。节流 400ms,
+     * 由采样/高光链驱动,状态变化才打日志。找不到栈时保持
+     * hook 信号的现状,不乱翻。
+     */
+    private fun checkMainPage(root: ViewGroup) {
+        val now = System.currentTimeMillis()
+        if (now - lastPageCheckMs < 400) return
+        lastPageCheckMs = now
+        try {
+            var childOnPath: View = root
+            var p = root.parent as? ViewGroup
+            var stack: ViewGroup? = null
+            var homeBranch: View? = null
+            while (p != null) {
+                val name = p.javaClass.name
+                if (name.endsWith(".FragmentStackView")) {
+                    stack = p
+                    homeBranch = childOnPath
+                    break
+                }
+                childOnPath = p
+                p = p.parent as? ViewGroup
+            }
+            val st = stack ?: return
+            var topVisible: View? = null
+            for (i in 0 until st.childCount) {
+                val c = st.getChildAt(i)
+                if (c.visibility == View.VISIBLE && c.width > 0 &&
+                    c.height > root.height / 2
+                ) topVisible = c
+            }
+            val isMain = topVisible == null || topVisible === homeBranch
+            if (isMain != mainPageVisible) {
+                setMainPageVisible(
+                    isMain,
+                    "栈顶=${topVisible?.javaClass?.simpleName} 主支=${homeBranch?.javaClass?.simpleName}"
+                )
+            }
+        } catch (t: Throwable) {
+            KuLog.d(TAG, "二级页判断异常: ${t.javaClass.simpleName}")
+        }
     }
 
     private fun hideView(v: View) {
@@ -520,7 +634,8 @@ object GlassDock {
      */
     private fun enforceHidden() {
         for (v in hiddenViews) {
-            // 歌词浮动层二级页放行,只在主 tab 页避让胶囊
+            // 续播提示条/歌词浮动层二级页放行,只在主 tab 页避让
+            if (!mainPageVisible && resumeViews.contains(v)) continue
             if (!mainPageVisible &&
                 (v.javaClass.name.contains("PlayerLyricFloatingButtonLayout") ||
                     v.javaClass.name.contains("IPlayerLyricFloatMenuView"))
@@ -790,9 +905,17 @@ object GlassDock {
             playerOrigMargins = marginsOf(player)
             playerOrigElevation = player.elevation
             applyFloatingShape(player)
-            if (player.elevation < dp(root.context, 6)) {
-                player.elevation = dp(root.context, 6).toFloat()
-            }
+            // v0.2.9 侧边灰带:播放条 elevation 投影在左右边缘
+            // 形成灰色竖带,归零(圆角裁剪保留)
+            player.elevation = 0f
+            KuLog.i(
+                TAG,
+                "灰带排查 player=${player.javaClass.simpleName} " +
+                    "elevation=${playerOrigElevation}->0 " +
+                    "bg=${bgView?.javaClass?.simpleName} " +
+                    "bgElevation=${bgView?.elevation} " +
+                    "capsuleElevation=${capsule?.elevation}"
+            )
             stopTitleMarquee(player)
         }
         val bg = bgView
@@ -888,6 +1011,17 @@ object GlassDock {
                 }
             }
         }
+        // 重复歌名去重(v0.2.9):同文案多份只留第一份显示
+        val seenTexts = mutableSetOf<String>()
+        for (tv in texts) {
+            val t = tv.text?.toString()?.trim().orEmpty()
+            if (t.isEmpty()) continue
+            if (!seenTexts.add(t) && tv.visibility == View.VISIBLE) {
+                tv.visibility = View.GONE
+                if (!hiddenDupTitles.contains(tv)) hiddenDupTitles.add(tv)
+                KuLog.i(TAG, "隐藏重复歌名 view「$t」")
+            }
+        }
         // 歌名/歌手:左缘被专辑图盖住的 TextView 推到其右侧
         val targetLeft = coverRight + dp(ctx, 10)
         var moved = 0
@@ -948,17 +1082,25 @@ object GlassDock {
         v.clipToOutline = true
     }
 
-    /** 关播放条内 TextView 跑马灯(有界扫描),原状态存档供还原。 */
+    /**
+     * 关播放条内全部 TextView 跑马灯(v0.2.9:只关 MARQUEE/
+     * isSelected 的不够,真机出现「ix) Wait」双份拼接)。
+     * ellipsize END+单行+repeatLimit 0,原状态存档供还原。
+     */
     private fun stopTitleMarquee(player: View) {
-        var budget = 120
+        var budget = 160
         fun walk(v: View, depth: Int) {
-            if (budget-- <= 0 || depth > 6) return
-            if (v is TextView &&
-                (v.ellipsize == TextUtils.TruncateAt.MARQUEE || v.isSelected)
-            ) {
-                savedTextStates.add(Triple(v, v.ellipsize, v.isSelected))
+            if (budget-- <= 0 || depth > 7) return
+            if (v is TextView && !v.text.isNullOrBlank()) {
+                if (savedTextStates.none { it.first === v }) {
+                    savedTextStates.add(Triple(v, v.ellipsize, v.isSelected))
+                    savedMarqueeRepeat.add(v to v.marqueeRepeatLimit)
+                }
                 v.ellipsize = TextUtils.TruncateAt.END
                 v.isSelected = false
+                v.marqueeRepeatLimit = 0
+                v.maxLines = 1
+                v.setSingleLine(true)
             }
             if (v is ViewGroup) for (i in 0 until v.childCount) walk(v.getChildAt(i), depth + 1)
         }
@@ -986,6 +1128,8 @@ object GlassDock {
                 tv.ellipsize = ellipsize
                 tv.isSelected = selected
             }
+            savedMarqueeRepeat.forEach { (tv, limit) -> tv.marqueeRepeatLimit = limit }
+            hiddenDupTitles.forEach { it.visibility = View.VISIBLE }
             savedTitleMargins.forEach { (tv, origMargin, origPadding) ->
                 if (origMargin >= 0) {
                     (tv.layoutParams as? ViewGroup.MarginLayoutParams)?.let { lp ->
@@ -1011,6 +1155,8 @@ object GlassDock {
         playerOrigMargins = null
         bgOrigMargins = null
         savedTextStates.clear()
+        savedMarqueeRepeat.clear()
+        hiddenDupTitles.clear()
         savedTitleMargins.clear()
         titleFixedFor = null
         avatarAnimView = null
@@ -1044,6 +1190,7 @@ object GlassDock {
         mainHandler.postDelayed({
             synchronized(this) { captureScheduled = false }
             if (capsule == null || attachedRoot !== root || periodicCaptureOff) return@postDelayed
+            checkMainPage(root)
             captureBackdrop(root)
             schedulePeriodicCapture(root)
         }, CAPTURE_INTERVAL_MS)
@@ -1063,11 +1210,13 @@ object GlassDock {
         mainHandler.postDelayed({
             synchronized(this) { highlightScheduled = false }
             val cap = capsule
-            if (cap == null || attachedRoot !== root ||
-                !mainPageVisible || !cap.isShown
-            ) return@postDelayed
-            glassDrawable?.invalidateSelf()
-            pillDrawable?.invalidateSelf()
+            if (cap == null || attachedRoot !== root) return@postDelayed
+            // 二级页也继续轮询栈顶,回主 tab 才能及时恢复胶囊
+            checkMainPage(root)
+            if (mainPageVisible && cap.isShown) {
+                glassDrawable?.invalidateSelf()
+                pillDrawable?.invalidateSelf()
+            }
             scheduleHighlightLoop(root)
         }, HIGHLIGHT_INTERVAL_MS)
     }
@@ -1093,8 +1242,13 @@ object GlassDock {
             val scale = 1f / CAPTURE_DOWNSCALE
             canvas.scale(scale, scale)
             canvas.translate(-cap.left.toFloat(), -cap.top.toFloat())
-            // 只光栅化胶囊区域:1/2 采样下耗时仍有界
-            canvas.clipRect(0f, 0f, cap.width.toFloat(), cap.height.toFloat())
+            // clip 必须用 root 坐标系的胶囊矩形(v0.2.9 根因修复):
+            // 旧版 clipRect(0,0,宽,高) 在 scale+translate 后被变换
+            // 到画布外,采样图基本为空,胶囊才又灰又不透明
+            canvas.clipRect(
+                cap.left.toFloat(), cap.top.toFloat(),
+                cap.right.toFloat(), cap.bottom.toFloat()
+            )
             val prevVisibility = cap.visibility
             cap.visibility = View.INVISIBLE
             try {
@@ -1114,6 +1268,16 @@ object GlassDock {
                 pill.setBackdrop(bmp, tv?.left ?: 0, tv?.top ?: 0)
             }
             if (old != null && old !== bmp && !old.isRecycled) old.recycle()
+            if (loggedGlassMode.compareAndSet(false, true)) {
+                val centerPx = bmp.getPixel(bmp.width / 2, bmp.height / 2)
+                KuLog.i(
+                    TAG,
+                    "玻璃模式=${if (glass.isShaderActive()) "AGSL" else "降级渐变"} " +
+                        "采样=${bmp.width}x${bmp.height} " +
+                        "中心像素alpha=${Color.alpha(centerPx)} " +
+                        "胶囊=${cap.width}x${cap.height}px"
+                )
+            }
         } catch (t: Throwable) {
             KuLog.d(TAG, "玻璃背景采样失败,降级渐变玻璃: ${t.javaClass.simpleName}")
             return
@@ -1291,7 +1455,7 @@ object GlassDock {
             setPadding(padH, padV, padH, padV)
             // 液态玻璃自绘:背景采样模糊+透光+镜面高光+边缘亮边
             background = glass
-            elevation = dp(ctx, 14).toFloat()
+            elevation = dp(ctx, 4).toFloat()
             // 圆角 outline 让投影贴合胶囊形状,白底上轮廓清晰
             outlineProvider = object : ViewOutlineProvider() {
                 override fun getOutline(view: View, outline: Outline) {
@@ -1351,6 +1515,9 @@ object GlassDock {
         @Volatile private var envR = 0.94f
         @Volatile private var envG = 0.96f
         @Volatile private var envB = 0.98f
+
+        fun isShaderActive(): Boolean =
+            !shaderFailed && Build.VERSION.SDK_INT >= 33
 
         fun setBackdrop(bmp: Bitmap, offsetX: Int, offsetY: Int) {
             backdrop = bmp
@@ -1487,21 +1654,21 @@ object GlassDock {
                 )
                 canvas.drawBitmap(bmp, src, rect, backdropPaint)
             } else {
-                clipPaint.color = Color.argb(150, 245, 247, 250)
+                clipPaint.color = Color.argb(90, 245, 247, 250)
                 canvas.drawRect(rect, clipPaint)
             }
             // 透光渐变:上部更亮,下部更透
             tintPaint.shader = LinearGradient(
                 rect.left, rect.top, rect.left, rect.bottom,
-                Color.argb(64, 255, 255, 255),
-                Color.argb(24, 255, 255, 255),
+                Color.argb(36, 255, 255, 255),
+                Color.argb(12, 255, 255, 255),
                 Shader.TileMode.CLAMP
             )
             canvas.drawRect(rect, tintPaint)
             // 顶部镜面高光带
             specularPaint.shader = LinearGradient(
                 rect.left, rect.top, rect.left, rect.top + rect.height() * 0.55f,
-                Color.argb(130, 255, 255, 255),
+                Color.argb(80, 255, 255, 255),
                 Color.argb(0, 255, 255, 255),
                 Shader.TileMode.CLAMP
             )
@@ -1604,7 +1771,7 @@ object GlassDock {
                     col.g = backdrop.eval(bp).g;
                     col.b = backdrop.eval(bp - bca).b;
                     half luma = dot(col, half3(0.299, 0.587, 0.114));
-                    col = mix(half3(luma), col, half(1.25));
+                    col = mix(half3(luma), col, half(1.15));
                     float v = clamp(p.y / max(size.y, 1.0), 0.0, 1.0);
                     // 极淡环境色映射:表面轻微映采样平均色,
                     // 边缘略强于中心,模拟真实玻璃反光
@@ -1613,10 +1780,11 @@ object GlassDock {
                     // 浅色透光 tint:中心只混约 1/4 保通透清晰,
                     // 边缘/顶部略多;亮度下限保留,绝不黑坨
                     half3 tintTarget = half3(0.94, 0.96, 0.98);
-                    float tintAmt = 0.24 + 0.22 * edge
-                        + 0.14 * pow(1.0 - v, 2.5);
+                    float tintAmt = 0.08 + 0.20 * edge
+                        + 0.06 * pow(1.0 - v, 2.5);
                     col = mix(col, tintTarget, half(tintAmt));
-                    col = max(col, half3(0.72, 0.75, 0.79));
+                    // v0.2.9 去掉亮度下限:它把下层内容全洗成
+                    // 浅灰,正是胶囊又灰又不透明的帮凶
                     // 随动白色高光:亮斑沿轮廓缓慢漂移
                     // (角位置随 time 转,约 18 秒一圈,细腻不刺眼)
                     float ang = atan(dir.y, dir.x);
@@ -1628,7 +1796,7 @@ object GlassDock {
                     // 顶部静态镜面高光(极淡)+ 底部内阴影给厚度
                     col += half(pow(clamp(1.0 - v, 0.0, 1.0), 3.0) * 0.10);
                     col -= half(pow(v, 3.0) * 0.05);
-                    return half4(clamp(col, half3(0.0), half3(1.0)), half(0.96));
+                    return half4(clamp(col, half3(0.0), half3(1.0)), half(0.92));
                 }
             """
         }
@@ -1654,11 +1822,11 @@ object GlassDock {
             val tv = TextView(ctx).apply {
                 text = label
                 // v0.2.5 细长胶囊:紧凑文字药丸,触摸区 50dp 高
-                textSize = 15f
+                textSize = 14f
                 gravity = Gravity.CENTER
-                minimumWidth = dp(ctx, 76)
+                minimumWidth = dp(ctx, 92)
                 minimumHeight = dp(ctx, ITEM_MIN_HEIGHT_DP)
-                setPadding(dp(ctx, 18), dp(ctx, 10), dp(ctx, 18), dp(ctx, 10))
+                setPadding(dp(ctx, 14), dp(ctx, 8), dp(ctx, 14), dp(ctx, 8))
                 setOnClickListener {
                     try {
                         item.performClick()
@@ -1763,6 +1931,7 @@ object GlassDock {
             KuLog.e(TAG, "恢复原底栏异常", t)
         }
         hiddenViews.clear()
+        resumeViews.clear()
         bgView = null
         playerView = null
         lockedPlayerHeightPx = 0

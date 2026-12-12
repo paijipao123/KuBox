@@ -20,6 +20,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.View
@@ -119,6 +120,13 @@ import java.util.concurrent.atomic.AtomicInteger
  * 计算((fragCoord-origin+offset)/降采样倍数),不用 localMatrix;
  * tint 固定浅色透光并设亮度下限(与浅色目标混 55%),绝不
  * 整块变黑,白底靠细深描边+投影区分。折射/色散保留。
+ *
+ * v0.2.8 按用户 Liquid Glass 设计规则重做质感:透镜折射为核
+ * 心、不是毛玻璃——采样降采样 1/8->1/2,shader 中心区域零
+ * 偏移零模糊,下层文字清晰可辨,只在边缘带(约 14dp)内做
+ * 折射弯折+轻微色散;边缘白色高光随时间沿轮廓缓慢漂移
+ * (time uniform,约 25fps 有界刷新,二级页/不可见停);表面
+ * 极淡环境色映射(采样平均色),浅 tint+亮度下限保留不黑坨。
  */
 object GlassDock {
 
@@ -152,8 +160,15 @@ object GlassDock {
         ITEM_MIN_HEIGHT_DP + CAPSULE_PAD_V_DP * 2 + CAPSULE_BOTTOM_DP + GAP_BELOW_PLAYER_DP
     /** 背景采样周期(ms):节流刷新液态玻璃后方内容。 */
     private const val CAPTURE_INTERVAL_MS = 1_500L
-    /** 背景采样降采样倍数:截 1/8 尺寸,放大绘制即模糊。 */
-    private const val CAPTURE_DOWNSCALE = 8
+    /**
+     * 背景采样降采样倍数(v0.2.8):1/2。旧版 1/8 放大即重度
+     * 模糊,违背「中间通透、下层文字清晰」;1/2 下中心区域
+     * 文字/图形可辨,折射只在 shader 边缘带内发生。采样时
+     * clip 到胶囊区域,只光栅化胶囊后方,耗时仍有界。
+     */
+    private const val CAPTURE_DOWNSCALE = 2
+    /** 随动高光刷新间隔(ms):约 25fps 上限,只重绘胶囊小区域。 */
+    private const val HIGHLIGHT_INTERVAL_MS = 40L
     /** 单次采样耗时上限(ms):连续超限则停用周期采样,只在刷新时采。 */
     private const val CAPTURE_SLOW_MS = 60L
     /**
@@ -229,6 +244,8 @@ object GlassDock {
     @Volatile private var periodicCaptureOff = false
     @Volatile private var slowCaptureCount = 0
     @Volatile private var captureScheduled = false
+    /** 随动高光刷新链是否已排(v0.2.8),防重复排任务。 */
+    @Volatile private var highlightScheduled = false
 
     /** 当前是否主 tab 页(v0.2.6):二级页藏胶囊、播放条贴底。 */
     @Volatile private var mainPageVisible = true
@@ -301,7 +318,10 @@ object GlassDock {
         val root = attachedRoot
         if (root != null) {
             reposition(root)
-            if (visible) captureBackdrop(root)
+            if (visible) {
+                captureBackdrop(root)
+                scheduleHighlightLoop(root)
+            }
         }
         KuLog.i(
             TAG,
@@ -377,6 +397,7 @@ object GlassDock {
             cap.postDelayed({ enforceHidden(); reposition(root) }, 600)
             cap.postDelayed({ enforceHidden(); reposition(root) }, 1500)
             schedulePeriodicCapture(root)
+            scheduleHighlightLoop(root)
             KuLog.i(
                 TAG,
                 "悬浮胶囊已挂载,条目 ${itemViews.size} 个 ${currentLabels}," +
@@ -413,6 +434,7 @@ object GlassDock {
             // 切 tab/焦点变化后内容变了,刷新一次玻璃背景采样
             captureBackdrop(root)
             schedulePeriodicCapture(root)
+            scheduleHighlightLoop(root)
         } catch (t: Throwable) {
             KuLog.e(TAG, "胶囊刷新异常(保持现状)", t)
         }
@@ -1028,9 +1050,33 @@ object GlassDock {
     }
 
     /**
-     * 采样胶囊后方内容:临时隐藏胶囊,把 root 按 1/8 降采样画进
-     * 小 bitmap(只取胶囊区域),喂给 LiquidGlassDrawable 放大绘制
-     * 即得模糊+透光。失败/异常只降级为无采样玻璃渐变,不影响使用。
+     * 随动高光刷新链(v0.2.8):约 25fps 只 invalidate 胶囊与
+     * 选中药丸 drawable,shader 内 time uniform 驱动边缘高光
+     * 沿轮廓缓慢漂移。胶囊卸载/进二级页/不可见即停,不空转;
+     * 回主 tab 或重新挂载时由调用方重新排。单任务链有界。
+     */
+    private fun scheduleHighlightLoop(root: ViewGroup) {
+        synchronized(this) {
+            if (highlightScheduled) return
+            highlightScheduled = true
+        }
+        mainHandler.postDelayed({
+            synchronized(this) { highlightScheduled = false }
+            val cap = capsule
+            if (cap == null || attachedRoot !== root ||
+                !mainPageVisible || !cap.isShown
+            ) return@postDelayed
+            glassDrawable?.invalidateSelf()
+            pillDrawable?.invalidateSelf()
+            scheduleHighlightLoop(root)
+        }, HIGHLIGHT_INTERVAL_MS)
+    }
+
+    /**
+     * 采样胶囊后方内容:临时隐藏胶囊,把 root 按 1/2 降采样画进
+     * bitmap(只取胶囊区域并 clip 光栅范围),喂给
+     * LiquidGlassDrawable:中心通透清晰,边缘带 shader 折射。
+     * 失败/异常只降级为无采样玻璃渐变,不影响使用。
      * 耗时自适应:连续两次超 CAPTURE_SLOW_MS 就停周期采样。
      */
     private fun captureBackdrop(root: ViewGroup) {
@@ -1047,6 +1093,8 @@ object GlassDock {
             val scale = 1f / CAPTURE_DOWNSCALE
             canvas.scale(scale, scale)
             canvas.translate(-cap.left.toFloat(), -cap.top.toFloat())
+            // 只光栅化胶囊区域:1/2 采样下耗时仍有界
+            canvas.clipRect(0f, 0f, cap.width.toFloat(), cap.height.toFloat())
             val prevVisibility = cap.visibility
             cap.visibility = View.INVISIBLE
             try {
@@ -1277,7 +1325,7 @@ object GlassDock {
         private val backdropPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             isFilterBitmap = true
             colorFilter = ColorMatrixColorFilter(
-                ColorMatrix().apply { setSaturation(1.65f) }
+                ColorMatrix().apply { setSaturation(1.25f) }
             )
         }
         private val tintPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -1299,28 +1347,44 @@ object GlassDock {
 
         /** 背景亮度 0..1(v0.2.6 白底对比度):亮时 shader 减白增暗边。 */
         @Volatile private var brightFactor = 0.5f
+        /** 采样平均色(v0.2.8 环境色映射):表面极淡映射环境色。 */
+        @Volatile private var envR = 0.94f
+        @Volatile private var envG = 0.96f
+        @Volatile private var envB = 0.98f
 
         fun setBackdrop(bmp: Bitmap, offsetX: Int, offsetY: Int) {
             backdrop = bmp
             backdropOffsetX = offsetX
             backdropOffsetY = offsetY
-            // 采样图很小(1/8),算平均亮度供自适应 tint,开销有界
+            // 采样图 1/2 尺寸,隔点算平均亮度+平均色(环境色
+            // 映射),开销有界
             try {
                 var sum = 0L
+                var sumR = 0L
+                var sumG = 0L
+                var sumB = 0L
                 var count = 0
                 var y = 0
                 while (y < bmp.height) {
                     var x = 0
                     while (x < bmp.width) {
                         val px = bmp.getPixel(x, y)
-                        sum += (Color.red(px) * 299 + Color.green(px) * 587 +
-                            Color.blue(px) * 114) / 1000
+                        val r = Color.red(px)
+                        val g = Color.green(px)
+                        val b = Color.blue(px)
+                        sum += (r * 299 + g * 587 + b * 114) / 1000
+                        sumR += r; sumG += g; sumB += b
                         count++
-                        x += 2
+                        x += 4
                     }
-                    y += 2
+                    y += 4
                 }
-                if (count > 0) brightFactor = (sum / count).toFloat() / 255f
+                if (count > 0) {
+                    brightFactor = (sum / count).toFloat() / 255f
+                    envR = (sumR / count).toFloat() / 255f
+                    envG = (sumG / count).toFloat() / 255f
+                    envB = (sumB / count).toFloat() / 255f
+                }
             } catch (t: Throwable) {
                 // 亮度算不出就保持上次值,不影响绘制
             }
@@ -1367,9 +1431,18 @@ object GlassDock {
                     "downscale", CAPTURE_DOWNSCALE.toFloat()
                 )
                 shader.setFloatUniform("radius", radius)
-                shader.setFloatUniform("bendPx", density * 16f)
-                shader.setFloatUniform("caPx", density * 1.6f)
+                // 折射只在边缘带内(v0.2.8):带宽约 14dp,带内
+                // 最大弯折约 10dp,中心零偏移保持通透清晰
+                shader.setFloatUniform("bendPx", density * 10f)
+                shader.setFloatUniform("caPx", density * 1.2f)
+                shader.setFloatUniform("edgeBandPx", density * 14f)
                 shader.setFloatUniform("bright", brightFactor)
+                shader.setFloatUniform("envColor", envR, envG, envB)
+                // 随动高光相位:秒,取模防 float 精度漂移
+                shader.setFloatUniform(
+                    "time",
+                    (SystemClock.uptimeMillis() % 3_600_000L) / 1000f
+                )
                 shaderPaint.shader = shader
                 canvas.drawPath(path, shaderPaint)
                 true
@@ -1399,17 +1472,20 @@ object GlassDock {
                 drawEdgeStroke(canvas, radius)
                 return
             }
-            // 降级配方(v0.2.5):采样背景放大+透光渐变+高光+内阴影
-            // 底层:采样背景(略放大 1.15 倍模拟边缘折射位移)
+            // 降级配方:采样背景 1:1 透光(v0.2.8 中心通透清晰,
+            // 不再放大模拟模糊)+极淡透光渐变+高光+内阴影
             val bmp = backdrop
             if (bmp != null && !bmp.isRecycled) {
-                val growX = rect.width() * 0.075f
-                val growY = rect.height() * 0.15f
-                val dst = RectF(
-                    rect.left - growX, rect.top - growY,
-                    rect.right + growX, rect.bottom + growY
+                // 药丸只取采样图中对应区域,胶囊取整图
+                val src = android.graphics.Rect(
+                    (backdropOffsetX / CAPTURE_DOWNSCALE).coerceIn(0, bmp.width - 1),
+                    (backdropOffsetY / CAPTURE_DOWNSCALE).coerceIn(0, bmp.height - 1),
+                    ((backdropOffsetX + rect.width().toInt()) / CAPTURE_DOWNSCALE)
+                        .coerceIn(1, bmp.width),
+                    ((backdropOffsetY + rect.height().toInt()) / CAPTURE_DOWNSCALE)
+                        .coerceIn(1, bmp.height)
                 )
-                canvas.drawBitmap(bmp, null, dst, backdropPaint)
+                canvas.drawBitmap(bmp, src, rect, backdropPaint)
             } else {
                 clipPaint.color = Color.argb(150, 245, 247, 250)
                 canvas.drawRect(rect, clipPaint)
@@ -1417,8 +1493,8 @@ object GlassDock {
             // 透光渐变:上部更亮,下部更透
             tintPaint.shader = LinearGradient(
                 rect.left, rect.top, rect.left, rect.bottom,
-                Color.argb(96, 255, 255, 255),
-                Color.argb(38, 255, 255, 255),
+                Color.argb(64, 255, 255, 255),
+                Color.argb(24, 255, 255, 255),
                 Shader.TileMode.CLAMP
             )
             canvas.drawRect(rect, tintPaint)
@@ -1482,10 +1558,11 @@ object GlassDock {
 
         companion object {
             /**
-             * AGSL 液态玻璃:圆角矩形 SDF 算边缘距离,越靠边缘
-             * 采样坐标越向中心弯折(透镜折射/放大感),RGB 沿
-             * 径向错位出色散,叠饱和提升、透光、顶部镜面高光、
-             * 边缘 rim 亮边与底部内阴影。
+             * AGSL 液态玻璃(v0.2.8 设计规则):圆角矩形 SDF 算
+             * 距边缘距离,中心区域零偏移零模糊高度通透,只在
+             * 边缘带内采样向中心弯折(透镜折射)+轻微色散;
+             * 白色高光随 time 沿轮廓缓慢漂移;极淡环境色映射;
+             * 浅 tint+亮度下限防黑坨。
              */
             private const val AGSL_LIQUID_GLASS = """
                 uniform shader backdrop;
@@ -1496,7 +1573,10 @@ object GlassDock {
                 uniform float radius;
                 uniform float bendPx;
                 uniform float caPx;
+                uniform float edgeBandPx;
                 uniform float bright;
+                uniform float3 envColor;
+                uniform float time;
 
                 half4 main(float2 fragCoord) {
                     float2 p = fragCoord - origin;
@@ -1504,13 +1584,18 @@ object GlassDock {
                     float2 q = abs(p - c) - (c - radius);
                     float sd = length(max(q, float2(0.0)))
                         + min(max(q.x, q.y), 0.0) - radius;
-                    float inside = clamp(-sd / max(size.y * 0.5, 1.0), 0.0, 1.0);
-                    float edge = pow(1.0 - inside, 2.0);
+                    // 距边缘的内侧距离(px):中心大、边缘为 0。
+                    // 折射只在边缘带内发生,中心零偏移零模糊,
+                    // 下层文字/图形保持清晰可辨(透镜而非毛玻璃)
+                    float distIn = max(-sd, 0.0);
+                    float edge = 1.0 - smoothstep(0.0, edgeBandPx, distIn);
+                    float edgeCurve = pow(edge, 1.6);
                     float2 dir = (p - c) / max(size, float2(1.0));
                     float dl = length(dir);
                     dir = dl > 0.001 ? dir / dl : float2(0.0, -1.0);
-                    float2 sp = fragCoord - dir * bendPx * edge;
-                    float ca = caPx * edge;
+                    // 边缘弯折:越靠边采样越向中心拉(透镜放大感)
+                    float2 sp = fragCoord - dir * bendPx * edgeCurve;
+                    float ca = caPx * edge * edge;
                     // 画布坐标 -> 采样图坐标(显式,不靠 localMatrix)
                     float2 bp = (sp - origin + offset) / downscale;
                     float2 bca = dir * ca / downscale;
@@ -1519,19 +1604,30 @@ object GlassDock {
                     col.g = backdrop.eval(bp).g;
                     col.b = backdrop.eval(bp - bca).b;
                     half luma = dot(col, half3(0.299, 0.587, 0.114));
-                    col = mix(half3(luma), col, half(1.55));
+                    col = mix(half3(luma), col, half(1.25));
                     float v = clamp(p.y / max(size.y, 1.0), 0.0, 1.0);
-                    // v0.2.7 浅色液态玻璃:固定浅透光 tint 并设
-                    // 亮度下限,与浅色目标混 55% 起,背景再暗也
-                    // 绝不整块变黑;白底靠细深描边+投影区分轮廓
+                    // 极淡环境色映射:表面轻微映采样平均色,
+                    // 边缘略强于中心,模拟真实玻璃反光
+                    col = mix(col, half3(envColor),
+                        half(0.06 + 0.10 * edge));
+                    // 浅色透光 tint:中心只混约 1/4 保通透清晰,
+                    // 边缘/顶部略多;亮度下限保留,绝不黑坨
                     half3 tintTarget = half3(0.94, 0.96, 0.98);
-                    col = mix(col, tintTarget,
-                        half(0.55 + 0.20 * pow(1.0 - v, 2.5)));
+                    float tintAmt = 0.24 + 0.22 * edge
+                        + 0.14 * pow(1.0 - v, 2.5);
+                    col = mix(col, tintTarget, half(tintAmt));
                     col = max(col, half3(0.72, 0.75, 0.79));
+                    // 随动白色高光:亮斑沿轮廓缓慢漂移
+                    // (角位置随 time 转,约 18 秒一圈,细腻不刺眼)
+                    float ang = atan(dir.y, dir.x);
+                    float drift = pow(max(cos(ang - time * 0.35), 0.0), 3.0);
                     float rim = smoothstep(4.0, 0.0, abs(sd + 1.5));
-                    col += half(rim * 0.30);
-                    col += half(pow(clamp(1.0 - v, 0.0, 1.0), 3.0) * 0.16);
-                    col -= half(pow(v, 3.0) * 0.07);
+                    col += half(rim * (0.16 + 0.30 * drift));
+                    // 边缘带内的漂移光泽,随高光一起走
+                    col += half(edgeCurve * drift * 0.10);
+                    // 顶部静态镜面高光(极淡)+ 底部内阴影给厚度
+                    col += half(pow(clamp(1.0 - v, 0.0, 1.0), 3.0) * 0.10);
+                    col -= half(pow(v, 3.0) * 0.05);
                     return half4(clamp(col, half3(0.0), half3(1.0)), half(0.96));
                 }
             """

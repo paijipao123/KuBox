@@ -1914,15 +1914,22 @@ object GlassDock {
         private var downX = 0f
         private var downY = 0f
         private var dragging = false
+        /** tab 位置 -> 子 view 下标(中间 + 钮占一个子位)。 */
+        var tabIndices: List<Int> = emptyList()
+        fun tabChildIndex(pos: Int): Int =
+            tabIndices.getOrElse(pos) { pos }
+        private var pillMagnify = 1f
         private var lastDragX = 0f
         private val touchSlop = ViewConfiguration.get(ctx).scaledTouchSlop
 
         private fun childCenter(i: Int): Float {
-            val c = getChildAt(i); return c.left + c.width / 2f
+            val c = getChildAt(tabChildIndex(i))
+            return c.left + c.width / 2f
         }
         private fun nearestPos(centerX: Float): Int {
+            val n = if (tabIndices.isEmpty()) childCount else tabIndices.size
             var best = 0; var bd = Float.MAX_VALUE
-            for (i in 0 until childCount) {
+            for (i in 0 until n) {
                 val d = kotlin.math.abs(childCenter(i) - centerX)
                 if (d < bd) { bd = d; best = i }
             }
@@ -1932,10 +1939,12 @@ object GlassDock {
         private fun dragPillTo(centerX: Float, velocity: Float) {
             if (childCount == 0) return
             animator?.cancel()
+            val n = if (tabIndices.isEmpty()) childCount else tabIndices.size
             val first = childCenter(0)
-            val last = childCenter(childCount - 1)
+            val last = childCenter(n - 1)
             val cx = centerX.coerceIn(minOf(first, last), maxOf(first, last))
-            val baseW = getChildAt(pillTargetPos.coerceIn(0, childCount - 1)).width.toFloat()
+            val baseW = getChildAt(tabChildIndex(pillTargetPos.coerceIn(0, n - 1))).width.toFloat()
+            pillMagnify = 1.16f // 酷安式:拖动中药丸放大折射
             val stretch = (kotlin.math.abs(velocity) * 0.35f)
                 .coerceAtMost(baseW * 0.35f)
             pillW = baseW + stretch
@@ -2003,8 +2012,8 @@ object GlassDock {
 
         fun movePillTo(pos: Int, animate: Boolean) {
             pillTargetPos = pos
-            if (pos < 0 || pos >= childCount) return
-            val child = getChildAt(pos)
+            if (pos < 0 || tabChildIndex(pos) >= childCount) return
+            val child = getChildAt(tabChildIndex(pos))
             if (child.width <= 0) {
                 post { movePillTo(pos, false) }
                 return
@@ -2014,6 +2023,7 @@ object GlassDock {
             val tW = child.width.toFloat()
             val tH = child.height.toFloat()
             if (!animate || pillW <= 0f) {
+                pillMagnify = 1f
                 animator?.cancel()
                 pillLeft = tL; pillTop = tT; pillW = tW; pillH = tH
                 pillScaleY = 1f
@@ -2038,6 +2048,7 @@ object GlassDock {
                     pillTop = tT; pillH = tH
                     // 纵向 squash:途中压扁、落定过冲时胀起
                     pillScaleY = 1f - kotlin.math.sin(fc * Math.PI).toFloat() * 0.06f
+                    pillMagnify = 1.16f - 0.16f * fc
                     pillDrawable?.setBackdropOffset(pillLeftPx(), pillTopPx())
                     invalidate()
                 }
@@ -2050,8 +2061,9 @@ object GlassDock {
         ) {
             super.onLayout(changed, l, t, r, b)
             // 尺寸变化且没在滑动:药丸贴回目标条目
-            if (!dragging && animator?.isRunning != true && pillTargetPos in 0 until childCount) {
-                val child = getChildAt(pillTargetPos)
+            if (!dragging && animator?.isRunning != true &&
+                tabChildIndex(pillTargetPos) in 0 until childCount) {
+                val child = getChildAt(tabChildIndex(pillTargetPos))
                 if (child.width > 0) {
                     pillLeft = child.left.toFloat()
                     pillTop = child.top.toFloat()
@@ -2066,7 +2078,10 @@ object GlassDock {
             if (pill != null && pillW > 0f && pillH > 0f) {
                 canvas.save()
                 val cy = pillTop + pillH / 2f
-                canvas.scale(1f, pillScaleY, pillLeft + pillW / 2f, cy)
+                canvas.scale(
+                    pillMagnify, pillScaleY * pillMagnify,
+                    pillLeft + pillW / 2f, cy
+                )
                 pill.setBounds(
                     pillLeft.toInt(), pillTop.toInt(),
                     (pillLeft + pillW).toInt(), (pillTop + pillH).toInt()
@@ -2128,6 +2143,7 @@ object GlassDock {
         private var shaderFailed = false
 
         /** 背景亮度 0..1:文字对比度自适应+shader 用。 */
+        @Volatile var bendScale = 1f
         @Volatile var brightFactor = 0.5f
             private set
         /** 采样平均色(v0.2.8 环境色映射):表面极淡映射环境色。 */
@@ -2225,7 +2241,7 @@ object GlassDock {
                 shader.setFloatUniform("radius", radius)
                 // 折射只在边缘带内(v0.2.8):带宽约 14dp,带内
                 // 最大弯折约 10dp,中心零偏移保持通透清晰
-                shader.setFloatUniform("bendPx", density * 16f)
+                shader.setFloatUniform("bendPx", density * 16f * bendScale)
                 shader.setFloatUniform("caPx", density * 2.2f)
                 shader.setFloatUniform("edgeBandPx", density * 18f)
                 shader.setFloatUniform("pillBoost", if (isPill) 1f else 0f)
@@ -2466,8 +2482,12 @@ object GlassDock {
             }
         }
         cap.onDragHighlight = { pos ->
-            for (i in 0 until cap.childCount) {
-                val tv = cap.getChildAt(i) as? TextView ?: continue
+            for (i in 0 until items.size) {
+                val tv = cap.getChildAt(cap.tabChildIndex(i)) as? TextView ?: continue
+                tv.setTextColor(
+                    if (i == pos) Color.rgb(0, 145, 255)
+                    else Color.argb(242, 255, 255, 255)
+                )
                 tv.typeface = if (i == pos) Typeface.DEFAULT_BOLD
                     else Typeface.DEFAULT
                 tv.scaleX = if (i == pos) 1.07f else 1f
@@ -2499,7 +2519,44 @@ object GlassDock {
                 }
             }
             cap.addView(tv)
+            // 酷安式中间独立 + 圆钮(2 tab 时插在中间,点开 KuBox 设置)
+            if (pos == 0 && items.size == 2) {
+                val plus = TextView(ctx).apply {
+                    text = "+"
+                    textSize = 22f
+                    gravity = Gravity.CENTER
+                    setTextColor(Color.WHITE)
+                    minimumWidth = dp(ctx, 46)
+                    minimumHeight = dp(ctx, 46)
+                    background = android.graphics.drawable.GradientDrawable()
+                        .apply {
+                            shape = android.graphics.drawable.GradientDrawable.OVAL
+                            setColor(Color.argb(70, 255, 255, 255))
+                            setStroke(dp(ctx, 1), Color.argb(160, 255, 255, 255))
+                        }
+                    setOnClickListener {
+                        try {
+                            val intent = android.content.Intent()
+                                .setClassName(
+                                    "simple.hook.kubox",
+                                    "simple.hook.kubox.ui.SettingsActivity"
+                                )
+                                .addFlags(
+                                    android.content.Intent.FLAG_ACTIVITY_NEW_TASK
+                                )
+                            ctx.startActivity(intent)
+                        } catch (t: Throwable) {
+                            KuLog.e(TAG, "打开 KuBox 设置失败", t)
+                        }
+                    }
+                }
+                val lp = LinearLayout.LayoutParams(dp(ctx, 46), dp(ctx, 46))
+                lp.leftMargin = dp(ctx, 4); lp.rightMargin = dp(ctx, 4)
+                cap.addView(plus, lp)
+            }
         }
+        cap.tabIndices = if (items.size == 2) listOf(0, 2)
+            else items.indices.toList()
         setSelectedCapsulePos(selectedCapsulePos.coerceIn(0, items.size - 1), animate = false)
         return true
     }
@@ -2544,13 +2601,13 @@ object GlassDock {
         if (pill == null) {
             pill = LiquidGlassDrawable(
                 cap.context.resources.displayMetrics.density, isPill = true
-            )
+            ).apply { bendScale = 1.7f }
             pillDrawable = pill
             lastBackdrop?.let { pill.setBackdrop(it, cap.pillLeftPx(), cap.pillTopPx()) }
         }
         cap.pillDrawable = pill
-        for (i in 0 until cap.childCount) {
-            val tv = cap.getChildAt(i) as? TextView ?: continue
+        for (i in 0 until itemViews.size) {
+            val tv = cap.getChildAt(cap.tabChildIndex(i)) as? TextView ?: continue
             tv.background = null
             tv.typeface = if (i == pos) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
             val target = if (i == pos) 1.07f else 1f
@@ -2569,10 +2626,11 @@ object GlassDock {
         val cap = capsule ?: return
         val bright = glassDrawable?.brightFactor ?: 0.5f
         val darkBg = bright < 0.45f
-        for (i in 0 until cap.childCount) {
-            val tv = cap.getChildAt(i) as? TextView ?: continue
+        for (i in 0 until itemViews.size) {
+            val tv = cap.getChildAt(cap.tabChildIndex(i)) as? TextView ?: continue
             if (i == selectedCapsulePos) {
-                tv.setTextColor(Color.rgb(16, 18, 24))
+                // 酷安式选中变色:酷狗蓝
+                tv.setTextColor(Color.rgb(0, 145, 255))
                 tv.setShadowLayer(2f, 0f, 1f, Color.argb(120, 255, 255, 255))
             } else if (darkBg) {
                 tv.setTextColor(Color.argb(242, 255, 255, 255))

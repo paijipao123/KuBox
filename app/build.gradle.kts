@@ -11,8 +11,8 @@ android {
         applicationId = "simple.hook.kubox"
         minSdk = 26
         targetSdk = 34
-        versionCode = 12
-        versionName = "0.2.9"
+        versionCode = 13
+        versionName = "0.3.0"
     }
 
     buildTypes {

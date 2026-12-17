@@ -137,12 +137,29 @@ import java.util.concurrent.atomic.AtomicInteger
  * 大幅降低消除侧边灰色投影带;二级页改轮询 FragmentStackView
  * 栈顶判断(onFragmentPause 在压栈式二级页不触发);歌名全
  * 面关跑马灯+去重;续播提示条按文案「上次播放到」避让。
+ *
+ * v0.3.0 替换式挂载(用户提议,APK 反编译确认结构):
+ * AdditionalLayout(FrameLayout) > LinearLayout(N/w) >
+ * PlayingBarRootLayout + BottomTabView(FrameLayout,字段 f=
+ * BottomMainTabLayout,getTabLayout()/getTing()/getMine());
+ * BottomTabView 自行重写 setVisibility(I),BottomBackgroundView
+ * 有 setClipToPlayingBar(Z)。胶囊不再悬浮盖在 AdditionalLayout
+ * 上,而是插进 BottomTabView 的父 LinearLayout、占它原来的
+ * index,原容器 GONE 在流内塌陷。由此删掉一整类悬浮 bug:
+ * 播放条不用 translationY 上移、背景层不用塌陷算高、胶囊
+ * 锚点不用量测(布局系统自己排,播放条天然在胶囊上方)、
+ * 二级页显隐镜像宿主对 BottomTabView 的 setVisibility
+ * (压栈轮询保留作兜底)。结构对不上(父容器不是流式布局)
+ * 时回退 v0.2.9 悬浮挂载,不硬来。玻璃采样坐标改按
+ * getLocationInWindow 差值算,嵌套多深都对。
  */
 object GlassDock {
 
     private const val TAG = "GlassDock"
     private const val CLS_ADDITIONAL = "com.kugou.android.app.additionalui.AdditionalLayout"
     private const val CLS_MAIN_FRAGMENT = "com.kugou.android.app.tabting.XTingMainFragment"
+    private const val CLS_BOTTOM_TAB_VIEW =
+        "com.kugou.android.app.additionalui.playingbar.BottomTabView"
     private const val CAPSULE_TAG = "kubox_glass_capsule"
 
     /** 全进程挂载尝试上限:超过就彻底放弃,本进程不再重试。 */
@@ -199,6 +216,15 @@ object GlassDock {
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile private var capsule: LinearLayout? = null
     @Volatile private var originalBar: View? = null
+    /** v0.3.0 替换式:被胶囊占位的原底栏容器(BottomTabView)。 */
+    @Volatile private var replacedContainer: View? = null
+    /** 胶囊实际父容器:替换式=原底栏的父 LinearLayout,悬浮回退=root。 */
+    @Volatile private var capsuleParent: ViewGroup? = null
+    @Volatile private var replacementMode = false
+    /** 我们自己藏原容器时置位,防 setVisibility 镜像误判宿主意图。 */
+    @Volatile private var suppressVisibilityMirror = false
+    /** BottomBackgroundView 原 clipToPlayingBar 值,restore 还原。 */
+    @Volatile private var bgOrigClipToPlayer: Boolean? = null
     @Volatile private var attachedRoot: ViewGroup? = null
     @Volatile private var itemViews: List<View> = emptyList()
     /** 胶囊条目在原底栏全部条目中的下标(选中态索引映射用)。 */
@@ -313,6 +339,27 @@ object GlassDock {
         n += HookUtil.hook(cl, CLS_MAIN_FRAGMENT, "onFragmentResume", 0, after = {
             mainHandler.post { setMainPageVisible(true, "onFragmentResume") }
         })
+        // v0.3.0 二级页显隐镜像:BottomTabView 自行重写
+        // setVisibility(I)(反编译确认),宿主进二级页藏底栏、
+        // 回主 tab 显底栏都走它。胶囊占了它的位置,就跟随
+        // 同一信号;宿主要显时胶囊显、原容器仍由我们压回 GONE。
+        n += HookUtil.hook(cl, CLS_BOTTOM_TAB_VIEW, "setVisibility", 1, after = { param ->
+            if (suppressVisibilityMirror) return@hook
+            val target = param.thisObject as? View ?: return@hook
+            if (target !== replacedContainer) return@hook
+            val vis = (param.args.getOrNull(0) as? Number)?.toInt() ?: return@hook
+            mainHandler.post {
+                if (vis == View.VISIBLE) {
+                    setMainPageVisible(true, "BottomTabView.setVisibility(VISIBLE)")
+                    // 宿主刚把原容器显出来,压回去,位置是胶囊的
+                    suppressVisibilityMirror = true
+                    try { target.visibility = View.GONE; target.alpha = 0f }
+                    finally { suppressVisibilityMirror = false }
+                } else {
+                    setMainPageVisible(false, "BottomTabView.setVisibility($vis)")
+                }
+            }
+        })
         KuLog.i(TAG, "GlassDock 安装完成,hook 点 $n")
     }
 
@@ -372,7 +419,7 @@ object GlassDock {
             if (!Prefs.get(Prefs.KEY_GLASS_DOCK)) return
             // 已挂载且根没变:只做轻量刷新(条目变化/气泡重现/位置跟随),
             // 不计尝试次数,绝不全树重扫挂载流程
-            if (capsule != null && attachedRoot === root && capsule?.parent === root) {
+            if (capsule != null && attachedRoot === root && capsule?.parent === capsuleParent) {
                 refreshMounted(root)
                 return
             }
@@ -398,14 +445,48 @@ object GlassDock {
             attachedRoot = root
             val ctx = root.context
             val cap = buildCapsule(ctx)
-            val lp = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply {
-                gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-                bottomMargin = dp(ctx, CAPSULE_BOTTOM_DP)
+            // v0.3.0 替换式挂载:占 BottomTabView 在父 LinearLayout
+            // 里的原 index。父容器是流式布局才成立;对不上就回退
+            // v0.2.9 悬浮挂到 AdditionalLayout,不硬来。
+            val container = if (bar.javaClass.name.endsWith(".BottomTabView")) bar
+                else findAncestor(bar, root) {
+                    it.javaClass.name.endsWith(".BottomTabView")
+                } ?: bar
+            val flowParent = container.parent as? LinearLayout
+            val flowIndex = flowParent?.indexOfChild(container) ?: -1
+            if (flowParent != null && flowParent !== root && flowIndex >= 0) {
+                replacementMode = true
+                replacedContainer = container
+                capsuleParent = flowParent
+                val lp = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    gravity = Gravity.CENTER_HORIZONTAL
+                    topMargin = dp(ctx, GAP_BELOW_PLAYER_DP)
+                    bottomMargin = dp(ctx, CAPSULE_BOTTOM_DP)
+                }
+                flowParent.addView(cap, flowIndex, lp)
+                KuLog.i(
+                    TAG,
+                    "替换式挂载:胶囊插入 ${flowParent.javaClass.simpleName}" +
+                        " index=$flowIndex(原 ${container.javaClass.simpleName} 位置," +
+                        "原高=${container.height}px lpH=${container.layoutParams?.height})"
+                )
+            } else {
+                replacementMode = false
+                replacedContainer = null
+                capsuleParent = root
+                val lp = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+                    bottomMargin = dp(ctx, CAPSULE_BOTTOM_DP)
+                }
+                root.addView(cap, lp)
+                KuLog.w(TAG, "父容器非流式布局,回退悬浮挂载 container=${container.javaClass.simpleName} parent=${container.parent?.javaClass?.simpleName}")
             }
-            root.addView(cap, lp)
             capsule = cap
             if (!rebuildItems(root)) return // rebuild 失败已 restore
             // 隐藏原底栏之前先找播放条并锁定其高度:隐藏动作会触发
@@ -424,7 +505,7 @@ object GlassDock {
             scheduleHighlightLoop(root)
             KuLog.i(
                 TAG,
-                "悬浮胶囊已挂载,条目 ${itemViews.size} 个 ${currentLabels}," +
+                "胶囊已挂载(${if (replacementMode) "替换式" else "悬浮回退"}),条目 ${itemViews.size} 个 ${currentLabels}," +
                     "原底栏已隐藏塌陷,播放条=${playerView?.javaClass?.simpleName}"
             )
             KuLog.count("$TAG.attached")
@@ -619,7 +700,14 @@ object GlassDock {
     }
 
     private fun hideView(v: View) {
-        if (v.visibility != View.GONE) v.visibility = View.GONE
+        // 藏被替换的原容器是我们自己的动作,别让 setVisibility
+        // 镜像把它误判成宿主要进二级页
+        if (v === replacedContainer) suppressVisibilityMirror = true
+        try {
+            if (v.visibility != View.GONE) v.visibility = View.GONE
+        } finally {
+            if (v === replacedContainer) suppressVisibilityMirror = false
+        }
         // 双保险:宿主若把 visibility 恢复回来,alpha 0 仍不可见,
         // 再由 layout 回调 enforceHidden 把 GONE 压回去(不占位)
         if (v.alpha != 0f) v.alpha = 0f
@@ -640,7 +728,12 @@ object GlassDock {
                 (v.javaClass.name.contains("PlayerLyricFloatingButtonLayout") ||
                     v.javaClass.name.contains("IPlayerLyricFloatMenuView"))
             ) continue
-            if (v.visibility != View.GONE) v.visibility = View.GONE
+            if (v === replacedContainer) suppressVisibilityMirror = true
+            try {
+                if (v.visibility != View.GONE) v.visibility = View.GONE
+            } finally {
+                if (v === replacedContainer) suppressVisibilityMirror = false
+            }
             if (v.alpha != 0f) v.alpha = 0f
         }
     }
@@ -665,6 +758,37 @@ object GlassDock {
      * 目标未定(还没量到播放条)时先不动,等 refresh 补锁后再收。
      */
     private fun collapseBackground(root: ViewGroup) {
+        if (replacementMode) {
+            // 替换式:胶囊在流内占原底栏高度区,背景层高度不用动
+            // (原高正好盖播放条+底栏区),只请宿主把背景裁到播放
+            // 条区(setClipToPlayingBar,反编译确认存在),胶囊后方
+            // 透出内容,玻璃才有东西可折射。原值存档 restore 还原。
+            val bg = bgView ?: findDirectChild(root) {
+                it.javaClass.name.endsWith(".BottomBackgroundView")
+            } ?: return
+            if (bgView == null) {
+                bgView = bg
+                bgOriginalHeight = bg.layoutParams?.height
+                    ?: ViewGroup.LayoutParams.WRAP_CONTENT
+                bgOriginalGravity =
+                    (bg.layoutParams as? FrameLayout.LayoutParams)?.gravity
+                        ?: Gravity.NO_GRAVITY
+                bgOrigClipToPlayer =
+                    HookUtil.call(bg, "getClipToPlayingBar") as? Boolean
+            }
+            if (bgOrigClipToPlayer == false) {
+                try {
+                    bg.javaClass.getMethod(
+                        "setClipToPlayingBar", Boolean::class.javaPrimitiveType
+                    ).invoke(bg, true)
+                    KuLog.i(TAG, "BottomBackgroundView setClipToPlayingBar(true),背景只盖播放条")
+                } catch (t: Throwable) {
+                    KuLog.w(TAG, "setClipToPlayingBar 调用失败,背景保持原样: ${t.javaClass.simpleName}")
+                    bgOrigClipToPlayer = null
+                }
+            }
+            return
+        }
         val bg = bgView ?: findDirectChild(root) {
             it.javaClass.name.endsWith(".BottomBackgroundView")
         } ?: return
@@ -866,6 +990,18 @@ object GlassDock {
      */
     private fun reposition(root: ViewGroup) {
         val cap = capsule ?: return
+        if (replacementMode) {
+            // 替换式:位置由父 LinearLayout 排,播放条/背景层零偏移,
+            // 只同步显隐与背景裁剪、播放条样式。无量测无锚点。
+            lockPlayerMetrics(root)
+            val wantVis = if (mainPageVisible) View.VISIBLE else View.GONE
+            if (cap.visibility != wantVis) cap.visibility = wantVis
+            playerView?.let { if (it.translationY != 0f) it.translationY = 0f }
+            bgView?.let { if (it.translationY != 0f) it.translationY = 0f }
+            collapseBackground(root)
+            styleFloatingPlayer(root)
+            return
+        }
         val lp = cap.layoutParams as? FrameLayout.LayoutParams ?: return
         lockPlayerMetrics(root)
         val margin = dp(root.context, CAPSULE_BOTTOM_DP)
@@ -1240,14 +1376,21 @@ object GlassDock {
             val bmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(bmp)
             val scale = 1f / CAPTURE_DOWNSCALE
+            // v0.3.0 胶囊嵌在父 LinearLayout 里,left/top 是相对
+            // 父容器的;采样要 root 坐标系偏移,用窗口坐标差算,
+            // 嵌套多深都对(悬浮回退时与旧 cap.left/top 等价)。
+            val capLoc = IntArray(2); cap.getLocationInWindow(capLoc)
+            val rootLoc = IntArray(2); root.getLocationInWindow(rootLoc)
+            val offX = capLoc[0] - rootLoc[0]
+            val offY = capLoc[1] - rootLoc[1]
             canvas.scale(scale, scale)
-            canvas.translate(-cap.left.toFloat(), -cap.top.toFloat())
+            canvas.translate(-offX.toFloat(), -offY.toFloat())
             // clip 必须用 root 坐标系的胶囊矩形(v0.2.9 根因修复):
             // 旧版 clipRect(0,0,宽,高) 在 scale+translate 后被变换
             // 到画布外,采样图基本为空,胶囊才又灰又不透明
             canvas.clipRect(
-                cap.left.toFloat(), cap.top.toFloat(),
-                cap.right.toFloat(), cap.bottom.toFloat()
+                offX.toFloat(), offY.toFloat(),
+                (offX + cap.width).toFloat(), (offY + cap.height).toFloat()
             )
             val prevVisibility = cap.visibility
             cap.visibility = View.INVISIBLE
@@ -1907,9 +2050,25 @@ object GlassDock {
                 listenerPlayer?.removeOnLayoutChangeListener(l)
             }
             // 还原被隐藏的底栏容器/气泡与背景层高度
-            hiddenViews.forEach {
-                it.visibility = View.VISIBLE
-                it.alpha = 1f
+            suppressVisibilityMirror = true
+            try {
+                hiddenViews.forEach {
+                    it.visibility = View.VISIBLE
+                    it.alpha = 1f
+                }
+            } finally {
+                suppressVisibilityMirror = false
+            }
+            // 还原背景裁剪(替换式 setClipToPlayingBar)
+            val origClip = bgOrigClipToPlayer
+            if (origClip != null) {
+                try {
+                    bgView?.javaClass?.getMethod(
+                        "setClipToPlayingBar", Boolean::class.javaPrimitiveType
+                    )?.invoke(bgView, origClip)
+                } catch (t: Throwable) {
+                    KuLog.d(TAG, "还原 setClipToPlayingBar 失败: ${t.javaClass.simpleName}")
+                }
             }
             bgView?.let { bg ->
                 bg.translationY = 0f
@@ -1942,6 +2101,10 @@ object GlassDock {
         listenerPlayer = null
         capsule = null
         originalBar = null
+        replacedContainer = null
+        capsuleParent = null
+        replacementMode = false
+        bgOrigClipToPlayer = null
         attachedRoot = null
         itemViews = emptyList()
         itemOriginalIndices = emptyList()

@@ -25,7 +25,9 @@ import android.os.SystemClock
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.MotionEvent
-import android.view.animation.OvershootInterpolator
+import android.view.animation.DecelerateInterpolator
+import android.view.Choreographer
+import android.view.ViewConfiguration
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
@@ -214,7 +216,8 @@ object GlassDock {
     private const val PLAYER_SHIFT_DP =
         ITEM_MIN_HEIGHT_DP + CAPSULE_PAD_V_DP * 2 + CAPSULE_BOTTOM_DP + GAP_BELOW_PLAYER_DP
     /** 背景采样周期(ms):节流刷新液态玻璃后方内容。 */
-    private const val CAPTURE_INTERVAL_MS = 600L
+    /** v0.3.4 实时采样:Choreographer 每 vsync 采一次(自适应降帧)。 */
+    private const val CAPTURE_INTERVAL_MS = 16L
     /**
      * 背景采样降采样倍数(v0.2.8):1/2。旧版 1/8 放大即重度
      * 模糊,违背「中间通透、下层文字清晰」;1/2 下中心区域
@@ -316,6 +319,15 @@ object GlassDock {
     @Volatile private var captureScheduled = false
     /** 随动高光刷新链是否已排(v0.2.8),防重复排任务。 */
     @Volatile private var highlightScheduled = false
+    @Volatile private var frameLoopOn = false
+    private var frameSkip = 0
+    private var frameCount = 0
+    private var captureCostEma = 0f
+    private var reuseBmp: Bitmap? = null
+    private var reuseCanvas: Canvas? = null
+    private val capLocArr = IntArray(2)
+    private val rootLocArr = IntArray(2)
+    private var captureSeq = 0
     /** 玻璃模式日志只打一次(AGSL/降级+采样是否成功)。 */
     private val loggedGlassMode = AtomicBoolean(false)
     /** 二级页轮询节流时间戳。 */
@@ -562,7 +574,7 @@ object GlassDock {
                 capsuleParent = flowParent
                 val lp = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
+                    dp(ctx, ITEM_MIN_HEIGHT_DP + CAPSULE_PAD_V_DP * 2)
                 ).apply {
                     gravity = Gravity.CENTER_HORIZONTAL
                     topMargin = dp(ctx, GAP_BELOW_PLAYER_DP)
@@ -581,7 +593,7 @@ object GlassDock {
                 capsuleParent = root
                 val lp = FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
+                    dp(ctx, ITEM_MIN_HEIGHT_DP + CAPSULE_PAD_V_DP * 2)
                 ).apply {
                     gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
                     bottomMargin = dp(ctx, CAPSULE_BOTTOM_DP)
@@ -591,14 +603,9 @@ object GlassDock {
             }
             capsule = cap
             if (!rebuildItems(root)) return // rebuild 失败已 restore
-            // 入场 Duang:从下方缩着弹上来过冲落定
-            cap.alpha = 0f
-            cap.scaleX = 0.78f; cap.scaleY = 0.78f
-            cap.translationY = dp(ctx, 26).toFloat()
-            cap.post {
-                cap.animate().alpha(1f).scaleX(1f).scaleY(1f).translationY(0f)
-                    .setDuration(560).setInterpolator(OvershootInterpolator(1.8f)).start()
-            }
+            // v0.3.4 无入场动画:直接落定,杜绝返回/挂载弹跳
+            cap.alpha = 1f; cap.scaleX = 1f; cap.scaleY = 1f
+            cap.translationY = 0f
             // 隐藏原底栏之前先找播放条并锁定其高度:隐藏动作会触发
             // layout,之后量到的尺寸可能已被背景/占位污染(v0.2.2
             // 反馈环),锁定值是锚点与背景塌陷的唯一依据。
@@ -1574,44 +1581,44 @@ object GlassDock {
      * 胶囊卸载即停、采样连续太慢自适应停用周期部分。
      */
     private fun schedulePeriodicCapture(root: ViewGroup) {
-        if (periodicCaptureOff) return
-        synchronized(this) {
-            if (captureScheduled) return
-            captureScheduled = true
-        }
-        mainHandler.postDelayed({
-            synchronized(this) { captureScheduled = false }
-            if (capsule == null || attachedRoot !== root || periodicCaptureOff) return@postDelayed
-            checkMainPage(root)
-            captureBackdrop(root)
-            schedulePeriodicCapture(root)
-        }, CAPTURE_INTERVAL_MS)
+        scheduleFrameLoop(root)
+    }
+
+    private fun scheduleHighlightLoop(root: ViewGroup) {
+        scheduleFrameLoop(root)
     }
 
     /**
-     * 随动高光刷新链(v0.2.8):约 25fps 只 invalidate 胶囊与
-     * 选中药丸 drawable,shader 内 time uniform 驱动边缘高光
-     * 沿轮廓缓慢漂移。胶囊卸载/进二级页/不可见即停,不空转;
-     * 回主 tab 或重新挂载时由调用方重新排。单任务链有界。
+     * v0.3.4 实时背景:Choreographer 每 vsync 在绘制前采样胶囊
+     * 后方一小块(复用 bitmap/canvas,clip 限光栅范围),滚动时
+     * 玻璃背景跟手不滞后。采样耗时 EMA 自适应:>7ms 隔帧,
+     * >14ms 隔 3 帧,避免拖垮宿主帧率。二级页只低频查栈顶。
      */
-    private fun scheduleHighlightLoop(root: ViewGroup) {
+    private fun scheduleFrameLoop(root: ViewGroup) {
         synchronized(this) {
-            if (highlightScheduled) return
-            highlightScheduled = true
+            if (frameLoopOn) return
+            frameLoopOn = true
         }
-        mainHandler.postDelayed({
-            synchronized(this) { highlightScheduled = false }
-            val cap = capsule
-            if (cap == null || attachedRoot !== root) return@postDelayed
-            // 二级页也继续轮询栈顶,回主 tab 才能及时恢复胶囊
-            checkMainPage(root)
-            if (mainPageVisible && cap.isShown) {
-                glassDrawable?.invalidateSelf()
-                pillDrawable?.invalidateSelf()
-                cap.invalidate()
+        val cb = object : Choreographer.FrameCallback {
+            override fun doFrame(frameTimeNanos: Long) {
+                val cap = capsule
+                if (cap == null || attachedRoot !== root) {
+                    synchronized(this@GlassDock) { frameLoopOn = false }
+                    return
+                }
+                frameCount++
+                if (!mainPageVisible || !cap.isShown) {
+                    if (frameCount % 30 == 0) checkMainPage(root)
+                } else if (frameSkip <= 0 || frameCount % (frameSkip + 1) == 0) {
+                    captureBackdrop(root)
+                    glassDrawable?.invalidateSelf()
+                    pillDrawable?.invalidateSelf()
+                    cap.invalidate()
+                }
+                Choreographer.getInstance().postFrameCallback(this)
             }
-            scheduleHighlightLoop(root)
-        }, HIGHLIGHT_INTERVAL_MS)
+        }
+        Choreographer.getInstance().postFrameCallback(cb)
     }
 
     /**
@@ -1634,14 +1641,20 @@ object GlassDock {
         try {
             val bw = (cap.width / CAPTURE_DOWNSCALE).coerceAtLeast(1)
             val bh = (cap.height / CAPTURE_DOWNSCALE).coerceAtLeast(1)
-            val bmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(bmp)
+            var bmp = reuseBmp
+            if (bmp == null || bmp.isRecycled || bmp.width != bw || bmp.height != bh) {
+                bmp = Bitmap.createBitmap(bw, bh, Bitmap.Config.ARGB_8888)
+                reuseBmp = bmp
+                reuseCanvas = Canvas(bmp)
+            }
+            val canvas = reuseCanvas!!
+            canvas.save()
             val scale = 1f / CAPTURE_DOWNSCALE
             // v0.3.0 胶囊嵌在父 LinearLayout 里,left/top 是相对
             // 父容器的;采样要 root 坐标系偏移,用窗口坐标差算,
             // 嵌套多深都对(悬浮回退时与旧 cap.left/top 等价)。
-            val capLoc = IntArray(2); cap.getLocationInWindow(capLoc)
-            val rootLoc = IntArray(2); source.getLocationInWindow(rootLoc)
+            val capLoc = capLocArr; cap.getLocationInWindow(capLoc)
+            val rootLoc = rootLocArr; source.getLocationInWindow(rootLoc)
             val offX = capLoc[0] - rootLoc[0]
             val offY = capLoc[1] - rootLoc[1]
             canvas.scale(scale, scale)
@@ -1659,16 +1672,20 @@ object GlassDock {
                 source.draw(canvas)
             } finally {
                 cap.visibility = prevVisibility
+                canvas.restore()
             }
             val old = lastBackdrop
             lastBackdrop = bmp
-            glass.setBackdrop(bmp, 0, 0)
+            captureSeq++
+            // 亮度/环境色统计每 30 帧算一次,其余帧只换图
+            if (captureSeq % 30 == 1 || old !== bmp) glass.setBackdrop(bmp, 0, 0)
+            else glass.invalidateSelf()
             // 选中药丸共用采样:偏移为药丸在胶囊内的位置
             pillDrawable?.let { pill ->
                 pill.setBackdrop(bmp, cap.pillLeftPx(), cap.pillTopPx())
             }
-            applyTextContrast()
-            if (old != null && old !== bmp && !old.isRecycled) old.recycle()
+            if (captureSeq % 30 == 1) applyTextContrast()
+            if (old != null && old !== bmp && old !== reuseBmp && !old.isRecycled) old.recycle()
             if (loggedGlassMode.compareAndSet(false, true)) {
                 val centerPx = bmp.getPixel(bmp.width / 2, bmp.height / 2)
                 KuLog.i(
@@ -1685,15 +1702,17 @@ object GlassDock {
             KuLog.d(TAG, "玻璃背景采样失败,降级渐变玻璃: ${t.javaClass.simpleName}")
             return
         }
-        val cost = System.currentTimeMillis() - startMs
-        if (cost > CAPTURE_SLOW_MS) {
-            slowCaptureCount++
-            if (slowCaptureCount >= 2 && !periodicCaptureOff) {
-                periodicCaptureOff = true
-                KuLog.w(TAG, "背景采样耗时 ${cost}ms 过高,停用周期采样(仅刷新时采样)")
-            }
-        } else {
-            slowCaptureCount = 0
+        val cost = (System.currentTimeMillis() - startMs).toFloat()
+        captureCostEma = if (captureCostEma == 0f) cost
+            else captureCostEma * 0.9f + cost * 0.1f
+        val newSkip = when {
+            captureCostEma > 14f -> 3
+            captureCostEma > 7f -> 1
+            else -> 0
+        }
+        if (newSkip != frameSkip) {
+            frameSkip = newSkip
+            KuLog.i(TAG, "实时采样耗时EMA=${captureCostEma}ms,隔帧=$frameSkip")
         }
     }
 
@@ -1888,6 +1907,96 @@ object GlassDock {
         private var pillScaleY = 1f
         private var animator: ValueAnimator? = null
         var pillTargetPos: Int = -1
+        /** 拖动松手选中回调(GlassDock 接:转发原条目点击)。 */
+        var onDragSelect: ((Int) -> Unit)? = null
+        /** 拖动中最近条目高亮回调(只改文字样式,不切 tab)。 */
+        var onDragHighlight: ((Int) -> Unit)? = null
+        private var downX = 0f
+        private var downY = 0f
+        private var dragging = false
+        private var lastDragX = 0f
+        private val touchSlop = ViewConfiguration.get(ctx).scaledTouchSlop
+
+        private fun childCenter(i: Int): Float {
+            val c = getChildAt(i); return c.left + c.width / 2f
+        }
+        private fun nearestPos(centerX: Float): Int {
+            var best = 0; var bd = Float.MAX_VALUE
+            for (i in 0 until childCount) {
+                val d = kotlin.math.abs(childCenter(i) - centerX)
+                if (d < bd) { bd = d; best = i }
+            }
+            return best
+        }
+        /** 药丸中心跟手指,夹在首末条目中心之间,速度拉伸。 */
+        private fun dragPillTo(centerX: Float, velocity: Float) {
+            if (childCount == 0) return
+            animator?.cancel()
+            val first = childCenter(0)
+            val last = childCenter(childCount - 1)
+            val cx = centerX.coerceIn(minOf(first, last), maxOf(first, last))
+            val baseW = getChildAt(pillTargetPos.coerceIn(0, childCount - 1)).width.toFloat()
+            val stretch = (kotlin.math.abs(velocity) * 0.35f)
+                .coerceAtMost(baseW * 0.35f)
+            pillW = baseW + stretch
+            pillLeft = cx - pillW / 2f
+            pillScaleY = 1f - (stretch / baseW.coerceAtLeast(1f)) * 0.18f
+            pillDrawable?.setBackdropOffset(pillLeftPx(), pillTopPx())
+            onDragHighlight?.invoke(nearestPos(cx))
+            invalidate()
+        }
+
+        override fun onInterceptTouchEvent(e: MotionEvent): Boolean {
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = e.x; downY = e.y; lastDragX = e.x
+                    dragging = false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (!dragging &&
+                        kotlin.math.abs(e.x - downX) > touchSlop &&
+                        kotlin.math.abs(e.x - downX) >
+                            kotlin.math.abs(e.y - downY)) {
+                        dragging = true
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                        return true
+                    }
+                }
+            }
+            return dragging
+        }
+
+        override fun onTouchEvent(e: MotionEvent): Boolean {
+            when (e.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downX = e.x; downY = e.y; lastDragX = e.x
+                    return true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (!dragging &&
+                        kotlin.math.abs(e.x - downX) > touchSlop) {
+                        dragging = true
+                        parent?.requestDisallowInterceptTouchEvent(true)
+                    }
+                    if (dragging) {
+                        dragPillTo(e.x, e.x - lastDragX)
+                        lastDragX = e.x
+                    }
+                    return true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (dragging) {
+                        dragging = false
+                        val pos = nearestPos(e.x)
+                        // 松手吸附到最近条目并确认选中(切 tab)
+                        movePillTo(pos, animate = true)
+                        onDragSelect?.invoke(pos)
+                    }
+                    return true
+                }
+            }
+            return super.onTouchEvent(e)
+        }
 
         fun pillLeftPx(): Int = pillLeft.toInt()
         fun pillTopPx(): Int = pillTop.toInt()
@@ -1916,9 +2025,8 @@ object GlassDock {
             val dist = kotlin.math.abs(tL - sL)
             animator?.cancel()
             animator = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 460
-                // 弹簧过冲:滑过头一点再弹回来,Duang 的核心
-                interpolator = OvershootInterpolator(1.45f)
+                duration = 300
+                interpolator = DecelerateInterpolator(1.6f)
                 addUpdateListener { va ->
                     val f = va.animatedValue as Float
                     val fc = f.coerceIn(0f, 1f)
@@ -1929,8 +2037,7 @@ object GlassDock {
                     pillW = sW + (tW - sW) * fc + stretch
                     pillTop = tT; pillH = tH
                     // 纵向 squash:途中压扁、落定过冲时胀起
-                    pillScaleY = 1f - kotlin.math.sin(fc * Math.PI).toFloat() * 0.10f +
-                        (f - fc) * 0.35f
+                    pillScaleY = 1f - kotlin.math.sin(fc * Math.PI).toFloat() * 0.06f
                     pillDrawable?.setBackdropOffset(pillLeftPx(), pillTopPx())
                     invalidate()
                 }
@@ -1943,7 +2050,7 @@ object GlassDock {
         ) {
             super.onLayout(changed, l, t, r, b)
             // 尺寸变化且没在滑动:药丸贴回目标条目
-            if (animator?.isRunning != true && pillTargetPos in 0 until childCount) {
+            if (!dragging && animator?.isRunning != true && pillTargetPos in 0 until childCount) {
                 val child = getChildAt(pillTargetPos)
                 if (child.width > 0) {
                     pillLeft = child.left.toFloat()
@@ -2305,7 +2412,7 @@ object GlassDock {
                     // tint:胶囊中心几乎不混(通透),药丸混白提亮
                     half3 tintTarget = half3(0.97, 0.98, 1.0);
                     float tintAmt = mix(
-                        0.20 + 0.18 * edge + 0.05 * pow(1.0 - v, 2.5),
+                        0.08 + 0.16 * edge + 0.03 * pow(1.0 - v, 2.5),
                         0.42 + 0.20 * edge,
                         pillBoost);
                     col = mix(col, tintTarget, half(tintAmt));
@@ -2321,7 +2428,7 @@ object GlassDock {
                     // alpha:中心低=真实内容直接透出,边缘高=
                     // 折射层显形;药丸整体更高更实
                     float alpha = mix(
-                        mix(0.38, 0.85, edgeCurve),
+                        mix(0.16, 0.80, edgeCurve),
                         mix(0.70, 0.92, edgeCurve),
                         pillBoost);
                     // AGSL 输出须预乘 alpha:旧版未预乘,中心
@@ -2349,6 +2456,24 @@ object GlassDock {
         itemOriginalIndices = items.map { it.third }
         currentLabels = items.map { it.second }
         cap.removeAllViews()
+        cap.onDragSelect = { pos ->
+            try {
+                items.getOrNull(pos)?.first?.performClick()
+                setSelectedCapsulePos(pos, animate = false)
+                KuLog.count("$TAG.dragSelect")
+            } catch (t: Throwable) {
+                KuLog.e(TAG, "胶囊拖动选中失败 pos=$pos", t)
+            }
+        }
+        cap.onDragHighlight = { pos ->
+            for (i in 0 until cap.childCount) {
+                val tv = cap.getChildAt(i) as? TextView ?: continue
+                tv.typeface = if (i == pos) Typeface.DEFAULT_BOLD
+                    else Typeface.DEFAULT
+                tv.scaleX = if (i == pos) 1.07f else 1f
+                tv.scaleY = tv.scaleX
+            }
+        }
         val ctx = root.context
         items.forEachIndexed { pos, (item, label, _) ->
             val tv = TextView(ctx).apply {
@@ -2361,28 +2486,8 @@ object GlassDock {
                 setPadding(dp(ctx, 14), dp(ctx, 8), dp(ctx, 14), dp(ctx, 8))
                 isClickable = true
                 // 按压动效:按下缩、松手弹簧回弹(不拦截点击)
-                setOnTouchListener { v, e ->
-                    val base = if (pos == selectedCapsulePos) 1.07f else 1f
-                    when (e.actionMasked) {
-                        MotionEvent.ACTION_DOWN -> {
-                            v.animate().scaleX(0.90f).scaleY(0.90f)
-                                .setDuration(110).start()
-                            cap.animate().scaleX(0.985f).scaleY(0.97f)
-                                .setDuration(110).start()
-                        }
-                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                            v.animate().scaleX(base).scaleY(base)
-                                .setDuration(380)
-                                .setInterpolator(OvershootInterpolator(2.2f))
-                                .start()
-                            cap.animate().scaleX(1f).scaleY(1f)
-                                .setDuration(420)
-                                .setInterpolator(OvershootInterpolator(1.9f))
-                                .start()
-                        }
-                    }
-                    false
-                }
+                // v0.3.4 无按压弹跳(拖动由 CapsuleLayout 接管)
+                setOnTouchListener { _, _ -> false }
                 setOnClickListener {
                     try {
                         item.performClick()
@@ -2449,13 +2554,7 @@ object GlassDock {
             tv.background = null
             tv.typeface = if (i == pos) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
             val target = if (i == pos) 1.07f else 1f
-            if (animate && changed) {
-                tv.animate().scaleX(target).scaleY(target)
-                    .setDuration(420)
-                    .setInterpolator(OvershootInterpolator(1.8f)).start()
-            } else {
-                tv.scaleX = target; tv.scaleY = target
-            }
+            tv.animate().cancel(); tv.scaleX = target; tv.scaleY = target
         }
         cap.movePillTo(pos, animate && changed)
         applyTextContrast()
@@ -2532,9 +2631,12 @@ object GlassDock {
             // 还原播放条上移(v0.2.4 互换位置)+悬浮圆角样式(v0.2.5)
             playerView?.translationY = 0f
             restorePlayerStyle()
+            synchronized(this) { frameLoopOn = false }
             glassDrawable = null
             pillDrawable = null
-            lastBackdrop?.let { if (!it.isRecycled) it.recycle() }
+            reuseBmp?.let { if (!it.isRecycled) it.recycle() }
+            reuseBmp = null; reuseCanvas = null
+            lastBackdrop?.let { if (it !== reuseBmp && !it.isRecycled) it.recycle() }
             lastBackdrop = null
             (capsule?.parent as? ViewGroup)?.removeView(capsule)
         } catch (t: Throwable) {

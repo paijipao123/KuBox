@@ -1,5 +1,6 @@
 package simple.hook.kubox.core
 
+import android.animation.ValueAnimator
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapShader
@@ -23,6 +24,8 @@ import android.os.Looper
 import android.os.SystemClock
 import android.text.TextUtils
 import android.view.Gravity
+import android.view.MotionEvent
+import android.view.animation.OvershootInterpolator
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewOutlineProvider
@@ -152,6 +155,18 @@ import java.util.concurrent.atomic.AtomicInteger
  * (压栈轮询保留作兜底)。结构对不上(父容器不是流式布局)
  * 时回退 v0.2.9 悬浮挂载,不硬来。玻璃采样坐标改按
  * getLocationInWindow 差值算,嵌套多深都对。
+ *
+ * v0.3.1 真液态玻璃+动效(用户「没有动效,完全不是 iOS 那种」):
+ * 1. 根因修复:旧采样只截 AdditionalLayout 本身,胶囊后方在该
+ *    容器里是透明黑,shader 以 0.92 alpha 画出来就是黑坨、黑字
+ *    压黑底。改截整窗 rootView(decor)胶囊后方真实内容;
+ * 2. 中心真通透:shader 中心 alpha 低(真实内容直接透出),
+ *    只边缘带 alpha 升高并做透镜折射弯折+色散,细白高光随
+ *    time 沿轮廓漂移;选中药丸为高亮白玻璃;
+ * 3. 动效:选中药丸在胶囊内滑动(弹簧 Overshoot 过冲+拉伸+
+ *    纵向 squash 的 Duang 感),按压缩放回弹,选中文字放大,
+ *    胶囊入场/回主 tab 弹出动画;
+ * 4. 文字对比度按采样亮度自适应:暗底白字、亮底黑字。
  */
 object GlassDock {
 
@@ -186,7 +201,7 @@ object GlassDock {
     private const val PLAYER_SHIFT_DP =
         ITEM_MIN_HEIGHT_DP + CAPSULE_PAD_V_DP * 2 + CAPSULE_BOTTOM_DP + GAP_BELOW_PLAYER_DP
     /** 背景采样周期(ms):节流刷新液态玻璃后方内容。 */
-    private const val CAPTURE_INTERVAL_MS = 1_500L
+    private const val CAPTURE_INTERVAL_MS = 600L
     /**
      * 背景采样降采样倍数(v0.2.8):1/2。旧版 1/8 放大即重度
      * 模糊,违背「中间通透、下层文字清晰」;1/2 下中心区域
@@ -195,7 +210,7 @@ object GlassDock {
      */
     private const val CAPTURE_DOWNSCALE = 2
     /** 随动高光刷新间隔(ms):约 25fps 上限,只重绘胶囊小区域。 */
-    private const val HIGHLIGHT_INTERVAL_MS = 40L
+    private const val HIGHLIGHT_INTERVAL_MS = 33L
     /** 单次采样耗时上限(ms):连续超限则停用周期采样,只在刷新时采。 */
     private const val CAPTURE_SLOW_MS = 60L
     /**
@@ -214,7 +229,7 @@ object GlassDock {
     private val DISCOUNT_REGEX = Regex("^\\d+(\\.\\d+)?折$")
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    @Volatile private var capsule: LinearLayout? = null
+    @Volatile private var capsule: CapsuleLayout? = null
     @Volatile private var originalBar: View? = null
     /** v0.3.0 替换式:被胶囊占位的原底栏容器(BottomTabView)。 */
     @Volatile private var replacedContainer: View? = null
@@ -373,6 +388,17 @@ object GlassDock {
         mainPageVisible = visible
         val cap = capsule ?: return
         cap.visibility = if (visible) View.VISIBLE else View.GONE
+        if (visible) {
+            // 回主 tab:胶囊 Duang 弹出(过冲弹簧),不只是硬显
+            cap.alpha = 0f
+            cap.scaleX = 0.82f; cap.scaleY = 0.82f
+            cap.translationY = dp(cap.context, 18).toFloat()
+            cap.animate().alpha(1f).scaleX(1f).scaleY(1f).translationY(0f)
+                .setDuration(480).setInterpolator(OvershootInterpolator(1.7f)).start()
+        } else {
+            cap.animate().cancel()
+            cap.alpha = 1f; cap.scaleX = 1f; cap.scaleY = 1f; cap.translationY = 0f
+        }
         // 续播提示条只在主 tab 页避让胶囊,二级页放行
         resumeViews.forEach {
             it.visibility = if (visible) View.GONE else View.VISIBLE
@@ -489,6 +515,14 @@ object GlassDock {
             }
             capsule = cap
             if (!rebuildItems(root)) return // rebuild 失败已 restore
+            // 入场 Duang:从下方缩着弹上来过冲落定
+            cap.alpha = 0f
+            cap.scaleX = 0.78f; cap.scaleY = 0.78f
+            cap.translationY = dp(ctx, 26).toFloat()
+            cap.post {
+                cap.animate().alpha(1f).scaleX(1f).scaleY(1f).translationY(0f)
+                    .setDuration(560).setInterpolator(OvershootInterpolator(1.8f)).start()
+            }
             // 隐藏原底栏之前先找播放条并锁定其高度:隐藏动作会触发
             // layout,之后量到的尺寸可能已被背景/占位污染(v0.2.2
             // 反馈环),锁定值是锚点与背景塌陷的唯一依据。
@@ -1352,6 +1386,7 @@ object GlassDock {
             if (mainPageVisible && cap.isShown) {
                 glassDrawable?.invalidateSelf()
                 pillDrawable?.invalidateSelf()
+                cap.invalidate()
             }
             scheduleHighlightLoop(root)
         }, HIGHLIGHT_INTERVAL_MS)
@@ -1369,6 +1404,10 @@ object GlassDock {
         val glass = glassDrawable ?: return
         if (!cap.isShown || cap.width <= 0 || cap.height <= 0) return
         if (root.width <= 0 || root.height <= 0) return
+        // v0.3.1 关键:截整窗 rootView,不是 AdditionalLayout。
+        // 胶囊后方在 AdditionalLayout 里是透明黑,截它必黑坨;
+        // 整窗才有页面真实内容供中心通透+边缘折射。
+        val source = (cap.rootView as? ViewGroup) ?: root
         val startMs = System.currentTimeMillis()
         try {
             val bw = (cap.width / CAPTURE_DOWNSCALE).coerceAtLeast(1)
@@ -1380,7 +1419,7 @@ object GlassDock {
             // 父容器的;采样要 root 坐标系偏移,用窗口坐标差算,
             // 嵌套多深都对(悬浮回退时与旧 cap.left/top 等价)。
             val capLoc = IntArray(2); cap.getLocationInWindow(capLoc)
-            val rootLoc = IntArray(2); root.getLocationInWindow(rootLoc)
+            val rootLoc = IntArray(2); source.getLocationInWindow(rootLoc)
             val offX = capLoc[0] - rootLoc[0]
             val offY = capLoc[1] - rootLoc[1]
             canvas.scale(scale, scale)
@@ -1395,7 +1434,7 @@ object GlassDock {
             val prevVisibility = cap.visibility
             cap.visibility = View.INVISIBLE
             try {
-                root.draw(canvas)
+                source.draw(canvas)
             } finally {
                 cap.visibility = prevVisibility
             }
@@ -1404,12 +1443,9 @@ object GlassDock {
             glass.setBackdrop(bmp, 0, 0)
             // 选中药丸共用采样:偏移为药丸在胶囊内的位置
             pillDrawable?.let { pill ->
-                val tv = capsule?.let { c ->
-                    if (selectedCapsulePos in 0 until c.childCount)
-                        c.getChildAt(selectedCapsulePos) else null
-                }
-                pill.setBackdrop(bmp, tv?.left ?: 0, tv?.top ?: 0)
+                pill.setBackdrop(bmp, cap.pillLeftPx(), cap.pillTopPx())
             }
+            applyTextContrast()
             if (old != null && old !== bmp && !old.isRecycled) old.recycle()
             if (loggedGlassMode.compareAndSet(false, true)) {
                 val centerPx = bmp.getPixel(bmp.width / 2, bmp.height / 2)
@@ -1586,10 +1622,10 @@ object GlassDock {
         }
     }
 
-    private fun buildCapsule(ctx: Context): LinearLayout {
+    private fun buildCapsule(ctx: Context): CapsuleLayout {
         val glass = LiquidGlassDrawable(ctx.resources.displayMetrics.density)
         glassDrawable = glass
-        val cap = LinearLayout(ctx).apply {
+        val cap = CapsuleLayout(ctx).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
             tag = CAPSULE_TAG
@@ -1598,7 +1634,9 @@ object GlassDock {
             setPadding(padH, padV, padH, padV)
             // 液态玻璃自绘:背景采样模糊+透光+镜面高光+边缘亮边
             background = glass
-            elevation = dp(ctx, 4).toFloat()
+            elevation = dp(ctx, 10).toFloat()
+            clipChildren = false
+            clipToPadding = false
             // 圆角 outline 让投影贴合胶囊形状,白底上轮廓清晰
             outlineProvider = object : ViewOutlineProvider() {
                 override fun getOutline(view: View, outline: Outline) {
@@ -1611,6 +1649,109 @@ object GlassDock {
         return cap
     }
 
+
+    /**
+     * 胶囊容器(v0.3.1):选中药丸不是某个 TextView 的背景,而是
+     * 画在文字下层的一块可动玻璃。切 tab 时药丸带弹簧过冲滑
+     * 过去,途中横向拉伸、纵向 squash(Duang 感),落定回弹。
+     */
+    class CapsuleLayout(ctx: Context) : LinearLayout(ctx) {
+        var pillDrawable: LiquidGlassDrawable? = null
+        private var pillLeft = 0f
+        private var pillTop = 0f
+        private var pillW = 0f
+        private var pillH = 0f
+        private var pillScaleY = 1f
+        private var animator: ValueAnimator? = null
+        var pillTargetPos: Int = -1
+
+        fun pillLeftPx(): Int = pillLeft.toInt()
+        fun pillTopPx(): Int = pillTop.toInt()
+
+        fun movePillTo(pos: Int, animate: Boolean) {
+            pillTargetPos = pos
+            if (pos < 0 || pos >= childCount) return
+            val child = getChildAt(pos)
+            if (child.width <= 0) {
+                post { movePillTo(pos, false) }
+                return
+            }
+            val tL = child.left.toFloat()
+            val tT = child.top.toFloat()
+            val tW = child.width.toFloat()
+            val tH = child.height.toFloat()
+            if (!animate || pillW <= 0f) {
+                animator?.cancel()
+                pillLeft = tL; pillTop = tT; pillW = tW; pillH = tH
+                pillScaleY = 1f
+                pillDrawable?.setBackdropOffset(pillLeftPx(), pillTopPx())
+                invalidate()
+                return
+            }
+            val sL = pillLeft; val sW = pillW
+            val dist = kotlin.math.abs(tL - sL)
+            animator?.cancel()
+            animator = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 460
+                // 弹簧过冲:滑过头一点再弹回来,Duang 的核心
+                interpolator = OvershootInterpolator(1.45f)
+                addUpdateListener { va ->
+                    val f = va.animatedValue as Float
+                    val fc = f.coerceIn(0f, 1f)
+                    pillLeft = sL + (tL - sL) * f
+                    // 途中拉伸:速度越快药丸越长,像液体被拽
+                    val stretch = kotlin.math.sin(fc * Math.PI).toFloat() *
+                        (dist * 0.22f).coerceAtMost(tW * 0.45f)
+                    pillW = sW + (tW - sW) * fc + stretch
+                    pillTop = tT; pillH = tH
+                    // 纵向 squash:途中压扁、落定过冲时胀起
+                    pillScaleY = 1f - kotlin.math.sin(fc * Math.PI).toFloat() * 0.10f +
+                        (f - fc) * 0.35f
+                    pillDrawable?.setBackdropOffset(pillLeftPx(), pillTopPx())
+                    invalidate()
+                }
+                start()
+            }
+        }
+
+        override fun onLayout(
+            changed: Boolean, l: Int, t: Int, r: Int, b: Int
+        ) {
+            super.onLayout(changed, l, t, r, b)
+            // 尺寸变化且没在滑动:药丸贴回目标条目
+            if (animator?.isRunning != true && pillTargetPos in 0 until childCount) {
+                val child = getChildAt(pillTargetPos)
+                if (child.width > 0) {
+                    pillLeft = child.left.toFloat()
+                    pillTop = child.top.toFloat()
+                    pillW = child.width.toFloat()
+                    pillH = child.height.toFloat()
+                }
+            }
+        }
+
+        override fun dispatchDraw(canvas: Canvas) {
+            val pill = pillDrawable
+            if (pill != null && pillW > 0f && pillH > 0f) {
+                canvas.save()
+                val cy = pillTop + pillH / 2f
+                canvas.scale(1f, pillScaleY, pillLeft + pillW / 2f, cy)
+                pill.setBounds(
+                    pillLeft.toInt(), pillTop.toInt(),
+                    (pillLeft + pillW).toInt(), (pillTop + pillH).toInt()
+                )
+                pill.draw(canvas)
+                canvas.restore()
+            }
+            super.dispatchDraw(canvas)
+        }
+
+        override fun onDetachedFromWindow() {
+            animator?.cancel()
+            super.onDetachedFromWindow()
+        }
+    }
+
     /**
      * iOS Liquid Glass 观感自绘 drawable:
      * - 底层:后方内容采样 bitmap 放大绘制(降采样即模糊),
@@ -1620,7 +1761,10 @@ object GlassDock {
      * - 底部:淡淡内阴影,给厚度感。
      * 无采样时降级为半透明玻璃渐变,观感仍在。
      */
-    class LiquidGlassDrawable(private val density: Float) : Drawable() {
+    class LiquidGlassDrawable(
+        private val density: Float,
+        private val isPill: Boolean = false
+    ) : Drawable() {
 
         @Volatile private var backdrop: Bitmap? = null
         /** 本 drawable 在采样区域(胶囊)内的偏移(px),药丸用。 */
@@ -1652,8 +1796,9 @@ object GlassDock {
         private var runtimeShader: RuntimeShader? = null
         private var shaderFailed = false
 
-        /** 背景亮度 0..1(v0.2.6 白底对比度):亮时 shader 减白增暗边。 */
-        @Volatile private var brightFactor = 0.5f
+        /** 背景亮度 0..1:文字对比度自适应+shader 用。 */
+        @Volatile var brightFactor = 0.5f
+            private set
         /** 采样平均色(v0.2.8 环境色映射):表面极淡映射环境色。 */
         @Volatile private var envR = 0.94f
         @Volatile private var envG = 0.96f
@@ -1661,6 +1806,12 @@ object GlassDock {
 
         fun isShaderActive(): Boolean =
             !shaderFailed && Build.VERSION.SDK_INT >= 33
+
+        fun setBackdropOffset(offsetX: Int, offsetY: Int) {
+            backdropOffsetX = offsetX
+            backdropOffsetY = offsetY
+            invalidateSelf()
+        }
 
         fun setBackdrop(bmp: Bitmap, offsetX: Int, offsetY: Int) {
             backdrop = bmp
@@ -1743,9 +1894,10 @@ object GlassDock {
                 shader.setFloatUniform("radius", radius)
                 // 折射只在边缘带内(v0.2.8):带宽约 14dp,带内
                 // 最大弯折约 10dp,中心零偏移保持通透清晰
-                shader.setFloatUniform("bendPx", density * 10f)
-                shader.setFloatUniform("caPx", density * 1.2f)
-                shader.setFloatUniform("edgeBandPx", density * 14f)
+                shader.setFloatUniform("bendPx", density * 16f)
+                shader.setFloatUniform("caPx", density * 2.2f)
+                shader.setFloatUniform("edgeBandPx", density * 18f)
+                shader.setFloatUniform("pillBoost", if (isPill) 1f else 0f)
                 shader.setFloatUniform("bright", brightFactor)
                 shader.setFloatUniform("envColor", envR, envG, envB)
                 // 随动高光相位:秒,取模防 float 精度漂移
@@ -1797,22 +1949,28 @@ object GlassDock {
                 )
                 canvas.drawBitmap(bmp, src, rect, backdropPaint)
             } else {
-                clipPaint.color = Color.argb(90, 245, 247, 250)
+                clipPaint.color = if (isPill) Color.argb(190, 255, 255, 255)
+                    else Color.argb(46, 255, 255, 255)
                 canvas.drawRect(rect, clipPaint)
             }
             // 透光渐变:上部更亮,下部更透
             tintPaint.shader = LinearGradient(
                 rect.left, rect.top, rect.left, rect.bottom,
-                Color.argb(36, 255, 255, 255),
-                Color.argb(12, 255, 255, 255),
+                Color.argb(if (isPill) 150 else 30, 255, 255, 255),
+                Color.argb(if (isPill) 90 else 8, 255, 255, 255),
                 Shader.TileMode.CLAMP
             )
             canvas.drawRect(rect, tintPaint)
             // 顶部镜面高光带
+            // 移动高光:亮带随时间横向漂移(降级配方也有动效)
+            val driftX = rect.left + rect.width() *
+                (0.5f + 0.42f * kotlin.math.sin(
+                    SystemClock.uptimeMillis() / 1400.0).toFloat())
             specularPaint.shader = LinearGradient(
-                rect.left, rect.top, rect.left, rect.top + rect.height() * 0.55f,
-                Color.argb(80, 255, 255, 255),
+                driftX - rect.width() * 0.45f, rect.top,
+                driftX + rect.width() * 0.45f, rect.bottom,
                 Color.argb(0, 255, 255, 255),
+                Color.argb(110, 255, 255, 255),
                 Shader.TileMode.CLAMP
             )
             canvas.drawRect(rect, specularPaint)
@@ -1835,13 +1993,13 @@ object GlassDock {
             // 固定轻量 alpha,不随亮度加重成黑边
             strokePaint.strokeWidth = density * 1.0f
             strokePaint.shader = null
-            strokePaint.color = Color.argb(56, 20, 24, 36)
+            strokePaint.color = Color.argb(if (brightFactor > 0.6f) 70 else 28, 20, 24, 36)
             canvas.drawRoundRect(rect, radius, radius, strokePaint)
             strokePaint.strokeWidth = density * 1.1f
             strokePaint.shader = LinearGradient(
                 rect.left, rect.top, rect.left, rect.bottom,
-                Color.argb(210, 255, 255, 255),
-                Color.argb(90, 255, 255, 255),
+                Color.argb(245, 255, 255, 255),
+                Color.argb(120, 255, 255, 255),
                 Shader.TileMode.CLAMP
             )
             canvas.drawRoundRect(rect, radius, radius, strokePaint)
@@ -1851,7 +2009,7 @@ object GlassDock {
             }
             strokePaint.strokeWidth = density * 0.6f
             strokePaint.shader = null
-            strokePaint.color = Color.argb(70, 255, 255, 255)
+            strokePaint.color = Color.argb(130, 255, 255, 255)
             canvas.drawRoundRect(inner, radius, radius, strokePaint)
         }
 
@@ -1887,6 +2045,7 @@ object GlassDock {
                 uniform float bright;
                 uniform float3 envColor;
                 uniform float time;
+                uniform float pillBoost;
 
                 half4 main(float2 fragCoord) {
                     float2 p = fragCoord - origin;
@@ -1894,19 +2053,18 @@ object GlassDock {
                     float2 q = abs(p - c) - (c - radius);
                     float sd = length(max(q, float2(0.0)))
                         + min(max(q.x, q.y), 0.0) - radius;
-                    // 距边缘的内侧距离(px):中心大、边缘为 0。
-                    // 折射只在边缘带内发生,中心零偏移零模糊,
-                    // 下层文字/图形保持清晰可辨(透镜而非毛玻璃)
                     float distIn = max(-sd, 0.0);
+                    // 边缘带:中心 0,贴边 1。折射/色散/不透明度
+                    // 全部只在带内发生,中心真通透(iOS 透镜感)
                     float edge = 1.0 - smoothstep(0.0, edgeBandPx, distIn);
-                    float edgeCurve = pow(edge, 1.6);
+                    float edgeCurve = pow(edge, 1.35);
                     float2 dir = (p - c) / max(size, float2(1.0));
                     float dl = length(dir);
                     dir = dl > 0.001 ? dir / dl : float2(0.0, -1.0);
-                    // 边缘弯折:越靠边采样越向中心拉(透镜放大感)
+                    // 透镜弯折:越靠边采样越向中心拉,边缘内容
+                    // 被放大挤压,这是液态玻璃的灵魂
                     float2 sp = fragCoord - dir * bendPx * edgeCurve;
                     float ca = caPx * edge * edge;
-                    // 画布坐标 -> 采样图坐标(显式,不靠 localMatrix)
                     float2 bp = (sp - origin + offset) / downscale;
                     float2 bca = dir * ca / downscale;
                     half3 col;
@@ -1914,32 +2072,36 @@ object GlassDock {
                     col.g = backdrop.eval(bp).g;
                     col.b = backdrop.eval(bp - bca).b;
                     half luma = dot(col, half3(0.299, 0.587, 0.114));
-                    col = mix(half3(luma), col, half(1.15));
+                    col = mix(half3(luma), col, half(1.28));
+                    col *= half(1.04);
                     float v = clamp(p.y / max(size.y, 1.0), 0.0, 1.0);
-                    // 极淡环境色映射:表面轻微映采样平均色,
-                    // 边缘略强于中心,模拟真实玻璃反光
+                    // 极淡环境色:边缘略强
                     col = mix(col, half3(envColor),
-                        half(0.06 + 0.10 * edge));
-                    // 浅色透光 tint:中心只混约 1/4 保通透清晰,
-                    // 边缘/顶部略多;亮度下限保留,绝不黑坨
-                    half3 tintTarget = half3(0.94, 0.96, 0.98);
-                    float tintAmt = 0.08 + 0.20 * edge
-                        + 0.06 * pow(1.0 - v, 2.5);
+                        half(0.03 + 0.10 * edge));
+                    // tint:胶囊中心几乎不混(通透),药丸混白提亮
+                    half3 tintTarget = half3(0.97, 0.98, 1.0);
+                    float tintAmt = mix(
+                        0.03 + 0.16 * edge + 0.05 * pow(1.0 - v, 2.5),
+                        0.42 + 0.20 * edge,
+                        pillBoost);
                     col = mix(col, tintTarget, half(tintAmt));
-                    // v0.2.9 去掉亮度下限:它把下层内容全洗成
-                    // 浅灰,正是胶囊又灰又不透明的帮凶
-                    // 随动白色高光:亮斑沿轮廓缓慢漂移
-                    // (角位置随 time 转,约 18 秒一圈,细腻不刺眼)
+                    // 随动白色高光:亮斑沿轮廓漂移,约 8 秒一圈
                     float ang = atan(dir.y, dir.x);
-                    float drift = pow(max(cos(ang - time * 0.35), 0.0), 3.0);
-                    float rim = smoothstep(4.0, 0.0, abs(sd + 1.5));
-                    col += half(rim * (0.16 + 0.30 * drift));
-                    // 边缘带内的漂移光泽,随高光一起走
-                    col += half(edgeCurve * drift * 0.10);
-                    // 顶部静态镜面高光(极淡)+ 底部内阴影给厚度
-                    col += half(pow(clamp(1.0 - v, 0.0, 1.0), 3.0) * 0.10);
-                    col -= half(pow(v, 3.0) * 0.05);
-                    return half4(clamp(col, half3(0.0), half3(1.0)), half(0.92));
+                    float drift = pow(max(cos(ang - time * 0.8), 0.0), 3.0);
+                    float rim = smoothstep(5.0, 0.0, abs(sd + 1.5));
+                    col += half(rim * (0.30 + 0.60 * drift));
+                    col += half(edgeCurve * drift * 0.18);
+                    // 顶部镜面+底部厚度阴影
+                    col += half(pow(clamp(1.0 - v, 0.0, 1.0), 3.0) * 0.14);
+                    col -= half(pow(v, 3.0) * 0.04);
+                    // alpha:中心低=真实内容直接透出,边缘高=
+                    // 折射层显形;药丸整体更高更实
+                    float alpha = mix(
+                        mix(0.20, 0.82, edgeCurve),
+                        mix(0.62, 0.94, edgeCurve),
+                        pillBoost);
+                    return half4(clamp(col, half3(0.0), half3(1.0)),
+                        half(alpha));
                 }
             """
         }
@@ -1965,11 +2127,35 @@ object GlassDock {
             val tv = TextView(ctx).apply {
                 text = label
                 // v0.2.5 细长胶囊:紧凑文字药丸,触摸区 50dp 高
-                textSize = 14f
+                textSize = 15f
                 gravity = Gravity.CENTER
                 minimumWidth = dp(ctx, 92)
                 minimumHeight = dp(ctx, ITEM_MIN_HEIGHT_DP)
                 setPadding(dp(ctx, 14), dp(ctx, 8), dp(ctx, 14), dp(ctx, 8))
+                isClickable = true
+                // 按压动效:按下缩、松手弹簧回弹(不拦截点击)
+                setOnTouchListener { v, e ->
+                    val base = if (pos == selectedCapsulePos) 1.07f else 1f
+                    when (e.actionMasked) {
+                        MotionEvent.ACTION_DOWN -> {
+                            v.animate().scaleX(0.90f).scaleY(0.90f)
+                                .setDuration(110).start()
+                            cap.animate().scaleX(0.985f).scaleY(0.97f)
+                                .setDuration(110).start()
+                        }
+                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                            v.animate().scaleX(base).scaleY(base)
+                                .setDuration(380)
+                                .setInterpolator(OvershootInterpolator(2.2f))
+                                .start()
+                            cap.animate().scaleX(1f).scaleY(1f)
+                                .setDuration(420)
+                                .setInterpolator(OvershootInterpolator(1.9f))
+                                .start()
+                        }
+                    }
+                    false
+                }
                 setOnClickListener {
                     try {
                         item.performClick()
@@ -1982,7 +2168,7 @@ object GlassDock {
             }
             cap.addView(tv)
         }
-        setSelectedCapsulePos(selectedCapsulePos.coerceIn(0, items.size - 1))
+        setSelectedCapsulePos(selectedCapsulePos.coerceIn(0, items.size - 1), animate = false)
         return true
     }
 
@@ -2016,29 +2202,58 @@ object GlassDock {
         setSelectedCapsulePos(pos)
     }
 
-    private fun setSelectedCapsulePos(pos: Int) {
+    private fun setSelectedCapsulePos(pos: Int, animate: Boolean = true) {
         val cap = capsule ?: return
         if (pos < 0 || pos >= cap.childCount) return
+        val changed = pos != selectedCapsulePos
         selectedCapsulePos = pos
+        // 药丸 drawable 只建一次,滑动靠 CapsuleLayout 动画
+        var pill = pillDrawable
+        if (pill == null) {
+            pill = LiquidGlassDrawable(
+                cap.context.resources.displayMetrics.density, isPill = true
+            )
+            pillDrawable = pill
+            lastBackdrop?.let { pill.setBackdrop(it, cap.pillLeftPx(), cap.pillTopPx()) }
+        }
+        cap.pillDrawable = pill
         for (i in 0 until cap.childCount) {
             val tv = cap.getChildAt(i) as? TextView ?: continue
-            if (i == pos) {
-                // 选中态:与胶囊共用背景采样的液态玻璃药丸
-                // (v0.2.6 shader 折射/色散,失败降级透光渐变)+黑字加粗
-                tv.setTextColor(Color.rgb(20, 20, 24))
-                tv.typeface = Typeface.DEFAULT_BOLD
-                val pill = LiquidGlassDrawable(
-                    tv.context.resources.displayMetrics.density
-                )
-                pillDrawable = pill
-                lastBackdrop?.let { pill.setBackdrop(it, tv.left, tv.top) }
-                tv.background = pill
+            tv.background = null
+            tv.typeface = if (i == pos) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+            val target = if (i == pos) 1.07f else 1f
+            if (animate && changed) {
+                tv.animate().scaleX(target).scaleY(target)
+                    .setDuration(420)
+                    .setInterpolator(OvershootInterpolator(1.8f)).start()
             } else {
-                // 未选文字加深(v0.2.6 白底可读),带轻微白影托底
-                tv.setTextColor(Color.rgb(32, 34, 42))
-                tv.typeface = Typeface.DEFAULT
-                tv.setShadowLayer(2f, 0f, 1f, Color.argb(90, 255, 255, 255))
-                tv.background = null
+                tv.scaleX = target; tv.scaleY = target
+            }
+        }
+        cap.movePillTo(pos, animate && changed)
+        applyTextContrast()
+    }
+
+    /**
+     * 文字对比度按背景亮度自适应(v0.3.1):暗底白字+黑影,
+     * 亮底黑字+白影;选中字在高亮白药丸上恒黑字加粗。
+     * 旧版恒黑字,暗色页上直接看不见。
+     */
+    private fun applyTextContrast() {
+        val cap = capsule ?: return
+        val bright = glassDrawable?.brightFactor ?: 0.5f
+        val darkBg = bright < 0.45f
+        for (i in 0 until cap.childCount) {
+            val tv = cap.getChildAt(i) as? TextView ?: continue
+            if (i == selectedCapsulePos) {
+                tv.setTextColor(Color.rgb(16, 18, 24))
+                tv.setShadowLayer(2f, 0f, 1f, Color.argb(120, 255, 255, 255))
+            } else if (darkBg) {
+                tv.setTextColor(Color.argb(242, 255, 255, 255))
+                tv.setShadowLayer(4f, 0f, 1f, Color.argb(170, 0, 0, 0))
+            } else {
+                tv.setTextColor(Color.rgb(24, 26, 34))
+                tv.setShadowLayer(3f, 0f, 1f, Color.argb(150, 255, 255, 255))
             }
         }
     }

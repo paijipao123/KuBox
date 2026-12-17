@@ -240,6 +240,9 @@ object GlassDock {
     @Volatile private var suppressVisibilityMirror = false
     /** BottomBackgroundView 原 clipToPlayingBar 值,restore 还原。 */
     @Volatile private var bgOrigClipToPlayer: Boolean? = null
+    @Volatile private var bgOrigVisibility: Int = View.VISIBLE
+    @Volatile private var bgOrigAlpha: Float = 1f
+    @Volatile private var bgHiddenLogged = false
     @Volatile private var attachedRoot: ViewGroup? = null
     @Volatile private var itemViews: List<View> = emptyList()
     /** 胶囊条目在原底栏全部条目中的下标(选中态索引映射用)。 */
@@ -271,6 +274,9 @@ object GlassDock {
     private var playerOrigMargins: IntArray? = null
     private var bgOrigMargins: IntArray? = null
     @Volatile private var playerOrigElevation: Float = 0f
+    private var playerOrigBg: Drawable? = null
+    private var coverOrigScale: FloatArray? = null
+    private var styledCover: View? = null
     /** 歌名等 TextView 原状态(ellipsize/isSelected),关跑马灯后还原用。 */
     private val savedTextStates =
         mutableListOf<Triple<TextView, TextUtils.TruncateAt?, Boolean>>()
@@ -809,17 +815,27 @@ object GlassDock {
                         ?: Gravity.NO_GRAVITY
                 bgOrigClipToPlayer =
                     HookUtil.call(bg, "getClipToPlayingBar") as? Boolean
+                bgOrigVisibility = bg.visibility
+                bgOrigAlpha = bg.alpha
             }
-            if (bgOrigClipToPlayer == false) {
-                try {
-                    bg.javaClass.getMethod(
-                        "setClipToPlayingBar", Boolean::class.javaPrimitiveType
-                    ).invoke(bg, true)
-                    KuLog.i(TAG, "BottomBackgroundView setClipToPlayingBar(true),背景只盖播放条")
-                } catch (t: Throwable) {
-                    KuLog.w(TAG, "setClipToPlayingBar 调用失败,背景保持原样: ${t.javaClass.simpleName}")
-                    bgOrigClipToPlayer = null
-                }
+            // v0.3.2 用户明确:底部背景层是大圆角椭圆黑块裁内容,
+            // 直接全透明。无条件 setClip(true)(旧版 getter 返回
+            // null 时从不调用,是椭圆还在的原因之一),再整层
+            // INVISIBLE+alpha0+清 background,胶囊/播放条边缘后
+            // 透出滚动内容。播放条自带背景,不依赖此层。
+            try {
+                bg.javaClass.getMethod(
+                    "setClipToPlayingBar", Boolean::class.javaPrimitiveType
+                ).invoke(bg, true)
+            } catch (t: Throwable) {
+                KuLog.w(TAG, "setClipToPlayingBar 调用失败: ${t.javaClass.simpleName}")
+            }
+            if (bg.visibility != View.INVISIBLE) bg.visibility = View.INVISIBLE
+            if (bg.alpha != 0f) bg.alpha = 0f
+            bg.background = null
+            if (!bgHiddenLogged) {
+                bgHiddenLogged = true
+                KuLog.i(TAG, "BottomBackgroundView 已全透明隐藏 origClip=$bgOrigClipToPlayer origVis=$bgOrigVisibility")
             }
             return
         }
@@ -1074,7 +1090,18 @@ object GlassDock {
             styledPlayer = player
             playerOrigMargins = marginsOf(player)
             playerOrigElevation = player.elevation
+            playerOrigBg = player.background
             applyFloatingShape(player)
+            // v0.3.2 播放条玻璃化:半透明圆角+细描边,不再实心棕块
+            player.background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = dp(player.context, 20).toFloat()
+                setColor(Color.argb(56, 24, 28, 40))
+                setStroke(dp(player.context, 1), Color.argb(90, 255, 255, 255))
+            }
+            if (player is ViewGroup) {
+                player.clipChildren = true
+                player.clipToPadding = true
+            }
             // v0.2.9 侧边灰带:播放条 elevation 投影在左右边缘
             // 形成灰色竖带,归零(圆角裁剪保留)
             player.elevation = 0f
@@ -1159,6 +1186,27 @@ object GlassDock {
         walk(player, 0)
         val coverView = cover ?: return false
         if (coverRight <= 0) return false
+        // v0.3.2 封面收进条内:缩至条高-12dp,圆角裁剪,不上下凸出
+        run {
+            val maxH = (player.height - dp(ctx, 12)).coerceAtLeast(dp(ctx, 24))
+            if (coverView.height > maxH) {
+                if (styledCover !== coverView) {
+                    styledCover = coverView
+                    coverOrigScale = floatArrayOf(coverView.scaleX, coverView.scaleY)
+                }
+                val s = maxH.toFloat() / coverView.height
+                coverView.scaleX = s; coverView.scaleY = s
+                coverRight = (coverRight - coverView.width * (1f - s) / 2).toInt()
+            }
+            val r = dp(ctx, 10).toFloat()
+            coverView.outlineProvider = object : ViewOutlineProvider() {
+                override fun getOutline(view: View, outline: Outline) {
+                    outline.setRoundRect(0, 0, view.width, view.height, r)
+                }
+            }
+            coverView.clipToOutline = true
+            KuLog.i(TAG, "播放条封面收进条内 cover=${coverView.width}x${coverView.height} playerH=${player.height}")
+        }
         // 唱片动画中心对齐专辑图中心(位移有界,防量错飞走)
         avatarAnim?.let { anim ->
             if (anim.width > 0 && anim.height > 0) {
@@ -1283,7 +1331,12 @@ object GlassDock {
     /** 还原播放条/背景层边距、圆角裁剪与文字状态(v0.2.5 样式)。 */
     private fun restorePlayerStyle() {
         try {
+            styledCover?.let { c ->
+                coverOrigScale?.let { c.scaleX = it[0]; c.scaleY = it[1] }
+                c.clipToOutline = false
+            }
             styledPlayer?.let { v ->
+                v.background = playerOrigBg
                 v.clipToOutline = false
                 v.outlineProvider = ViewOutlineProvider.BACKGROUND
                 v.elevation = playerOrigElevation
@@ -1453,7 +1506,9 @@ object GlassDock {
                     TAG,
                     "玻璃模式=${if (glass.isShaderActive()) "AGSL" else "降级渐变"} " +
                         "采样=${bmp.width}x${bmp.height} " +
-                        "中心像素alpha=${Color.alpha(centerPx)} " +
+                        "中心像素argb=${Color.alpha(centerPx)}," +
+                        "${Color.red(centerPx)},${Color.green(centerPx)}," +
+                        "${Color.blue(centerPx)} bgAlpha=${bgView?.alpha} " +
                         "胶囊=${cap.width}x${cap.height}px"
                 )
             }
@@ -2097,11 +2152,14 @@ object GlassDock {
                     // alpha:中心低=真实内容直接透出,边缘高=
                     // 折射层显形;药丸整体更高更实
                     float alpha = mix(
-                        mix(0.20, 0.82, edgeCurve),
-                        mix(0.62, 0.94, edgeCurve),
+                        mix(0.08, 0.78, edgeCurve),
+                        mix(0.45, 0.90, edgeCurve),
                         pillBoost);
-                    return half4(clamp(col, half3(0.0), half3(1.0)),
-                        half(alpha));
+                    // AGSL 输出须预乘 alpha:旧版未预乘,中心
+                    // alpha=0.2 仍按全色叠加=实心灰坨(v0.3.2修)
+                    half3 pc = clamp(col, half3(0.0), half3(1.0))
+                        * half(alpha);
+                    return half4(pc, half(alpha));
                 }
             """
         }
@@ -2286,6 +2344,8 @@ object GlassDock {
                 }
             }
             bgView?.let { bg ->
+                bg.visibility = bgOrigVisibility
+                bg.alpha = bgOrigAlpha
                 bg.translationY = 0f
                 bg.layoutParams?.let { lp ->
                     lp.height = bgOriginalHeight

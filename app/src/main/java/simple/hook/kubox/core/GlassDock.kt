@@ -167,6 +167,19 @@ import java.util.concurrent.atomic.AtomicInteger
  *    纵向 squash 的 Duang 感),按压缩放回弹,选中文字放大,
  *    胶囊入场/回主 tab 弹出动画;
  * 4. 文字对比度按采样亮度自适应:暗底白字、亮底黑字。
+ *
+ * v0.3.3 真机逐帧修复(视频+截图):
+ * 1. 大圆角描边框罩内容:播放条容器本身很高,给它套带 stroke
+ *    的玻璃背景=描边画在容器外框上;背景层也可能多实例只藏了
+ *    一个。改:播放条容器清背景无描边,玻璃只套高度合理的内层
+ *    条身;所有 BottomBackgroundView 实例全隐藏+清 outline。
+ * 2. 胶囊中心 alpha 0.08 太透,后面歌名透出来与「首页」打架:
+ *    中心升至 0.38 磨砂,tint 加重,药丸 0.70。
+ * 3. 原版底栏闪现约 1s:BottomTabView 构造后即 alpha=0,
+ *    setMainBottomBarRoot before 先藏,挂载同步执行+短重试,
+ *    识别失败不再消耗尝试次数。
+ * 4. 从播放/二级页返回胶囊弹跳:显隐恢复不再播入场动画,
+ *    只首次挂载与切 tab 药丸滑动有动效。
  */
 object GlassDock {
 
@@ -311,6 +324,10 @@ object GlassDock {
     private val resumeViews = mutableListOf<View>()
     /** 被去重隐藏的重复歌名 TextView,restore 还原。 */
     private val hiddenDupTitles = mutableListOf<TextView>()
+    /** v0.3.3 构造期就 alpha=0 防闪现的原底栏,restore 还原。 */
+    private val earlyHiddenViews = mutableListOf<View>()
+    /** v0.3.3 被玻璃化的播放条内层条身原背景,restore 还原。 */
+    private val styledInnerBgs = mutableListOf<Pair<View, Drawable?>>()
     private val savedMarqueeRepeat = mutableListOf<Pair<TextView, Int>>()
 
     /** 当前是否主 tab 页(v0.2.6):二级页藏胶囊、播放条贴底。 */
@@ -329,13 +346,42 @@ object GlassDock {
             return
         }
         var n = 0
+        // v0.3.3 提前 hook 防原版底栏闪现:BottomTabView 一构造
+        // 就 alpha=0(还没上树/首帧绘制前),挂载成功后由
+        // hideOriginalBar 正式 GONE;挂载失败 restore 还原 alpha。
+        n += HookUtil.hookConstructor(cl, CLS_BOTTOM_TAB_VIEW, after = { param ->
+            val v = param.thisObject as? View ?: return@hookConstructor
+            v.alpha = 0f
+            if (!earlyHiddenViews.contains(v)) earlyHiddenViews.add(v)
+        })
+        // 背景层构造即藏,防大圆角椭圆/描边首帧露面
+        n += HookUtil.hookConstructor(
+            cl,
+            "com.kugou.android.app.additionalui.playingbar.BottomBackgroundView",
+            after = { param ->
+                val v = param.thisObject as? View ?: return@hookConstructor
+                v.alpha = 0f
+                v.background = null
+                v.elevation = 0f
+                if (!earlyHiddenViews.contains(v)) earlyHiddenViews.add(v)
+            }
+        )
         // AdditionalLayout 自行声明的方法:底栏根 view 被设置时触发,
         // 参数即底栏容器,类名直达,不用扫树。触发次数天然有界。
-        n += HookUtil.hook(cl, CLS_ADDITIONAL, "setMainBottomBarRoot", 1, after = { param ->
-            val root = param.thisObject as? ViewGroup ?: return@hook
-            val bar = param.args.getOrNull(0) as? View
-            scheduleAttach(root, bar)
-        })
+        n += HookUtil.hook(cl, CLS_ADDITIONAL, "setMainBottomBarRoot", 1,
+            before = { param ->
+                // 宿主把原底栏塞进来之前先 alpha=0,首帧不闪原版
+                (param.args.getOrNull(0) as? View)?.let { bar ->
+                    bar.alpha = 0f
+                    if (!earlyHiddenViews.contains(bar)) earlyHiddenViews.add(bar)
+                }
+                null
+            },
+            after = { param ->
+                val root = param.thisObject as? ViewGroup ?: return@hook
+                val bar = param.args.getOrNull(0) as? View
+                scheduleAttach(root, bar)
+            })
         // 兜底触发点:同样是 AdditionalLayout 自行声明的方法,焦点变化才触发。
         n += HookUtil.hook(cl, CLS_ADDITIONAL, "onWindowFocusChanged", 1, after = { param ->
             val hasFocus = param.args.getOrNull(0) as? Boolean ?: return@hook
@@ -367,7 +413,16 @@ object GlassDock {
         n += HookUtil.hook(cl, CLS_BOTTOM_TAB_VIEW, "setVisibility", 1, after = { param ->
             if (suppressVisibilityMirror) return@hook
             val target = param.thisObject as? View ?: return@hook
-            if (target !== replacedContainer) return@hook
+            if (target !== replacedContainer) {
+                // 挂载前宿主显原底栏:alpha 压住防闪,等胶囊接管
+                if (capsule == null && Prefs.get(Prefs.KEY_GLASS_DOCK)) {
+                    target.alpha = 0f
+                    if (!earlyHiddenViews.contains(target)) {
+                        earlyHiddenViews.add(target)
+                    }
+                }
+                return@hook
+            }
             val vis = (param.args.getOrNull(0) as? Number)?.toInt() ?: return@hook
             mainHandler.post {
                 if (vis == View.VISIBLE) {
@@ -395,12 +450,11 @@ object GlassDock {
         val cap = capsule ?: return
         cap.visibility = if (visible) View.VISIBLE else View.GONE
         if (visible) {
-            // 回主 tab:胶囊 Duang 弹出(过冲弹簧),不只是硬显
-            cap.alpha = 0f
-            cap.scaleX = 0.82f; cap.scaleY = 0.82f
-            cap.translationY = dp(cap.context, 18).toFloat()
-            cap.animate().alpha(1f).scaleX(1f).scaleY(1f).translationY(0f)
-                .setDuration(480).setInterpolator(OvershootInterpolator(1.7f)).start()
+            // v0.3.3 从播放/二级页返回不重播入场动画(真机弹跳
+            // 一下很出戏):直接落定。动效只留首次挂载+切 tab。
+            cap.animate().cancel()
+            cap.alpha = 1f; cap.scaleX = 1f; cap.scaleY = 1f
+            cap.translationY = 0f
         } else {
             cap.animate().cancel()
             cap.alpha = 1f; cap.scaleX = 1f; cap.scaleY = 1f; cap.translationY = 0f
@@ -433,16 +487,29 @@ object GlassDock {
         )
     }
 
-    /** 合并连发触发:同一时刻最多排一个挂载任务。 */
+    /**
+     * 挂载触发(v0.3.3):同步先试一次(不等下一帧,原版不闪),
+     * 没就绪再短间隔有界重试 120/350/800ms。合并连发。
+     */
     private fun scheduleAttach(root: ViewGroup, barHint: View?) {
         if (gaveUp.get() && capsule == null) return
         synchronized(this) {
             if (pendingPosted) return
             pendingPosted = true
         }
-        mainHandler.post {
-            synchronized(this) { pendingPosted = false }
+        try {
             tryAttach(root, barHint)
+        } finally {
+            synchronized(this) { pendingPosted = false }
+        }
+        if (capsule == null && !gaveUp.get()) {
+            for (delay in longArrayOf(120L, 350L, 800L)) {
+                mainHandler.postDelayed({
+                    if (capsule == null && !gaveUp.get()) {
+                        tryAttach(root, barHint)
+                    }
+                }, delay)
+            }
         }
     }
 
@@ -456,19 +523,22 @@ object GlassDock {
                 return
             }
             if (gaveUp.get()) return
+            dumpTreeOnce(root)
+            val bar = identifyBottomBar(root, barHint)
+            if (bar == null) {
+                // v0.3.3 底栏还没就绪不算失败、不消耗次数,
+                // 短重试/下个触发点再来(旧版 3 次耗尽+2s 间隔
+                // 正是原版底栏闪现约 1s 的原因)
+                KuLog.d(TAG, "底栏未就绪,稍后重试")
+                return
+            }
             val now = System.currentTimeMillis()
-            if (now - lastAttemptMs < MIN_ATTEMPT_INTERVAL_MS) return
+            if (now - lastAttemptMs < 300L) return
             lastAttemptMs = now
             if (attempts.incrementAndGet() > MAX_ATTEMPTS) {
                 gaveUp.set(true)
                 warnOnce("胶囊挂载尝试已达上限 $MAX_ATTEMPTS 次,本进程放弃(原底栏保持原样)")
-                return
-            }
-            dumpTreeOnce(root)
-            val bar = identifyBottomBar(root, barHint)
-            if (bar == null) {
-                if (attempts.get() >= MAX_ATTEMPTS) gaveUp.set(true)
-                warnOnce("未识别到底栏容器,放弃胶囊(原底栏保持原样)")
+                restoreEarlyHidden()
                 return
             }
             // 换了根/底栏:先恢复旧的再挂新的
@@ -830,9 +900,41 @@ object GlassDock {
             } catch (t: Throwable) {
                 KuLog.w(TAG, "setClipToPlayingBar 调用失败: ${t.javaClass.simpleName}")
             }
+            // 树内所有 BottomBackgroundView 实例一并藏(旧版只藏
+            // 直属第一个,另一个实例的描边框罩在内容上)
+            var bgBudget = MAX_SCAN_NODES
+            fun hideBg(v: View, depth: Int) {
+                if (bgBudget-- <= 0 || depth > MAX_SCAN_DEPTH + 2) return
+                if (v.javaClass.name.endsWith(".BottomBackgroundView")) {
+                    v.visibility = View.INVISIBLE
+                    v.alpha = 0f
+                    v.background = null
+                    v.foreground = null
+                    v.elevation = 0f
+                    v.clipToOutline = false
+                    v.outlineProvider = ViewOutlineProvider.BACKGROUND
+                    if (v is ViewGroup) {
+                        v.clipChildren = true
+                        for (i in 0 until v.childCount) {
+                            val c = v.getChildAt(i)
+                            c.background = null
+                            c.foreground = null
+                            c.elevation = 0f
+                        }
+                    }
+                    return
+                }
+                if (v is ViewGroup) {
+                    for (i in 0 until v.childCount) hideBg(v.getChildAt(i), depth + 1)
+                }
+            }
+            hideBg(root, 0)
             if (bg.visibility != View.INVISIBLE) bg.visibility = View.INVISIBLE
             if (bg.alpha != 0f) bg.alpha = 0f
             bg.background = null
+            bg.foreground = null
+            bg.clipToOutline = false
+            bg.outlineProvider = ViewOutlineProvider.BACKGROUND
             if (!bgHiddenLogged) {
                 bgHiddenLogged = true
                 KuLog.i(TAG, "BottomBackgroundView 已全透明隐藏 origClip=$bgOrigClipToPlayer origVis=$bgOrigVisibility")
@@ -1091,13 +1193,24 @@ object GlassDock {
             playerOrigMargins = marginsOf(player)
             playerOrigElevation = player.elevation
             playerOrigBg = player.background
-            applyFloatingShape(player)
-            // v0.3.2 播放条玻璃化:半透明圆角+细描边,不再实心棕块
-            player.background = android.graphics.drawable.GradientDrawable().apply {
-                cornerRadius = dp(player.context, 20).toFloat()
-                setColor(Color.argb(56, 24, 28, 40))
-                setStroke(dp(player.context, 1), Color.argb(90, 255, 255, 255))
+            // v0.3.3 播放条容器可能很高(罩住下半屏),给它套
+            // 带描边背景=大圆角框罩内容。容器只清背景/裁剪,
+            // 玻璃套到高度合理的内层条身上,全程无 stroke。
+            val playerHdp = player.height / player.context.resources.displayMetrics.density
+            if (playerHdp in 36f..96f) {
+                applyFloatingShape(player)
+                player.background = android.graphics.drawable.GradientDrawable().apply {
+                    cornerRadius = dp(player.context, 20).toFloat()
+                    setColor(Color.argb(110, 24, 28, 40))
+                }
+            } else {
+                player.background = null
+                player.foreground = null
+                player.clipToOutline = false
+                player.outlineProvider = ViewOutlineProvider.BACKGROUND
+                KuLog.i(TAG, "播放条容器高 ${playerHdp}dp,清背景防大框,玻璃套内层")
             }
+            styleInnerPlayerBar(player)
             if (player is ViewGroup) {
                 player.clipChildren = true
                 player.clipToPadding = true
@@ -1116,7 +1229,7 @@ object GlassDock {
             stopTitleMarquee(player)
         }
         val bg = bgView
-        if (bg != null && styledBg !== bg) {
+        if (bg != null && styledBg !== bg && !replacementMode) {
             styledBg = bg
             bgOrigMargins = marginsOf(bg)
             applyFloatingShape(bg)
@@ -1128,11 +1241,65 @@ object GlassDock {
                 bg.clipToPadding = true
             }
         }
+        // 内层条身首次量不到尺寸时下次 reposition 再试
+        if (player != null && styledInnerBgs.isEmpty()) {
+            styleInnerPlayerBar(player)
+        }
         // 歌名避让+唱片动画对齐:量不到(未 layout)时下次再试,
         // 成功后 titleFixedFor 定住,不重复扫描
         if (player != null && titleFixedFor !== player) {
             if (fixTitleOverlap(player)) titleFixedFor = player
         }
+    }
+
+    /**
+     * 播放条内层条身玻璃化(v0.3.3):找宽度接近播放条、高度
+     * 36-90dp 且自带背景的内层 view,把实心深色背景换成半透明
+     * 玻璃(无描边)。原背景存档 restore 还原。
+     */
+    private fun styleInnerPlayerBar(player: View) {
+        if (player !is ViewGroup || player.width <= 0) return
+        val ctx = player.context
+        var budget = 160
+        fun walk(v: View, depth: Int) {
+            if (budget-- <= 0 || depth > 6) return
+            if (v !== player && v.visibility == View.VISIBLE &&
+                v.background != null &&
+                v.width > player.width * 0.8f &&
+                v.height in dp(ctx, 36)..dp(ctx, 90)
+            ) {
+                if (styledInnerBgs.none { it.first === v }) {
+                    styledInnerBgs.add(v to v.background)
+                    v.background = android.graphics.drawable.GradientDrawable()
+                        .apply {
+                            cornerRadius = dp(ctx, 20).toFloat()
+                            setColor(Color.argb(110, 24, 28, 40))
+                        }
+                    v.elevation = 0f
+                    KuLog.i(
+                        TAG,
+                        "播放条内层玻璃化 ${v.javaClass.simpleName} " +
+                            "${v.width}x${v.height}px"
+                    )
+                }
+                return
+            }
+            if (v is ViewGroup) {
+                for (i in 0 until v.childCount) walk(v.getChildAt(i), depth + 1)
+            }
+        }
+        walk(player, 0)
+    }
+
+    /** 还原构造期防闪隐藏(挂载放弃/恢复时原版底栏要回来)。 */
+    private fun restoreEarlyHidden() {
+        earlyHiddenViews.forEach {
+            if (!hiddenViews.contains(it)) {
+                it.alpha = 1f
+                if (it.visibility == View.INVISIBLE) it.visibility = View.VISIBLE
+            }
+        }
+        earlyHiddenViews.clear()
     }
 
     /**
@@ -1347,6 +1514,8 @@ object GlassDock {
                 v.outlineProvider = ViewOutlineProvider.BACKGROUND
                 restoreMargins(v, bgOrigMargins)
             }
+            styledInnerBgs.forEach { (v, bg) -> v.background = bg }
+            styledInnerBgs.clear()
             savedTextStates.forEach { (tv, ellipsize, selected) ->
                 tv.ellipsize = ellipsize
                 tv.isSelected = selected
@@ -2004,15 +2173,15 @@ object GlassDock {
                 )
                 canvas.drawBitmap(bmp, src, rect, backdropPaint)
             } else {
-                clipPaint.color = if (isPill) Color.argb(190, 255, 255, 255)
-                    else Color.argb(46, 255, 255, 255)
+                clipPaint.color = if (isPill) Color.argb(210, 255, 255, 255)
+                    else Color.argb(110, 28, 32, 44)
                 canvas.drawRect(rect, clipPaint)
             }
             // 透光渐变:上部更亮,下部更透
             tintPaint.shader = LinearGradient(
                 rect.left, rect.top, rect.left, rect.bottom,
-                Color.argb(if (isPill) 150 else 30, 255, 255, 255),
-                Color.argb(if (isPill) 90 else 8, 255, 255, 255),
+                Color.argb(if (isPill) 170 else 80, 255, 255, 255),
+                Color.argb(if (isPill) 110 else 50, 255, 255, 255),
                 Shader.TileMode.CLAMP
             )
             canvas.drawRect(rect, tintPaint)
@@ -2136,7 +2305,7 @@ object GlassDock {
                     // tint:胶囊中心几乎不混(通透),药丸混白提亮
                     half3 tintTarget = half3(0.97, 0.98, 1.0);
                     float tintAmt = mix(
-                        0.03 + 0.16 * edge + 0.05 * pow(1.0 - v, 2.5),
+                        0.20 + 0.18 * edge + 0.05 * pow(1.0 - v, 2.5),
                         0.42 + 0.20 * edge,
                         pillBoost);
                     col = mix(col, tintTarget, half(tintAmt));
@@ -2152,8 +2321,8 @@ object GlassDock {
                     // alpha:中心低=真实内容直接透出,边缘高=
                     // 折射层显形;药丸整体更高更实
                     float alpha = mix(
-                        mix(0.08, 0.78, edgeCurve),
-                        mix(0.45, 0.90, edgeCurve),
+                        mix(0.38, 0.85, edgeCurve),
+                        mix(0.70, 0.92, edgeCurve),
                         pillBoost);
                     // AGSL 输出须预乘 alpha:旧版未预乘,中心
                     // alpha=0.2 仍按全色叠加=实心灰坨(v0.3.2修)
@@ -2323,6 +2492,13 @@ object GlassDock {
                 listenerPlayer?.removeOnLayoutChangeListener(l)
             }
             // 还原被隐藏的底栏容器/气泡与背景层高度
+            earlyHiddenViews.forEach {
+                it.alpha = 1f
+                if (it.visibility == View.INVISIBLE) {
+                    it.visibility = View.VISIBLE
+                }
+            }
+            earlyHiddenViews.clear()
             suppressVisibilityMirror = true
             try {
                 hiddenViews.forEach {

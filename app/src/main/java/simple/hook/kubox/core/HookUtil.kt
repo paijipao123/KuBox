@@ -127,6 +127,46 @@ object HookUtil {
             n.startsWith("kotlin.") || n.startsWith("dalvik.")
     }
 
+    /**
+     * Hook 指定类的全部构造器(after 在构造完成后执行)。
+     * v0.3.3 防原版底栏首帧闪现:view 一构造就 alpha=0。
+     */
+    fun hookConstructor(
+        cl: ClassLoader,
+        className: String,
+        after: (HookParam) -> Unit
+    ): Int {
+        val xp = xposed ?: return 0
+        val clazz = findClass(cl, className) ?: return 0
+        var ok = 0
+        for (ctor in clazz.declaredConstructors) {
+            try {
+                ctor.isAccessible = true
+                xp.hook(ctor)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept { chain ->
+                        val result = chain.proceed()
+                        try {
+                            after(
+                                HookParam(
+                                    chain.thisObject,
+                                    chain.args.toTypedArray()
+                                )
+                            )
+                        } catch (t: Throwable) {
+                            KuLog.e("HookUtil", "构造器 after 异常 $className", t)
+                        }
+                        result
+                    }
+                ok++
+            } catch (t: Throwable) {
+                KuLog.e("HookUtil", "构造器 hook 失败 $className", t)
+            }
+        }
+        if (ok > 0) KuLog.i("HookUtil", "已 hook 构造器 $className x$ok")
+        return ok
+    }
+
     /** before 返回此值 = 跳过原方法,返回 null(void 方法用)。 */
     val SKIP = Any()
 

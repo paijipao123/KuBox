@@ -1936,6 +1936,78 @@ object GlassDock {
         fun tabChildIndex(pos: Int): Int =
             tabIndices.getOrElse(pos) { pos }
         private var pillMagnify = 1f
+        // Kyant DampedDragAnimation springs (Compose spring()):
+        // value dampingRatio=1 stiffness=1000 (critically damped,
+        // no wobble), scale damping 0.6/0.7 stiffness=250,
+        // pressProgress damping=1 stiffness=1000.
+        private var springCenter = 0f
+        private var springVel = 0f
+        private var springTarget = 0f
+        private var springActive = false
+        private var press = 0f
+        private var pressVel = 0f
+        private var pressTarget = 0f
+        private var scaleCur = 1f
+        private var scaleVel = 0f
+        private var lastFrameNs = 0L
+        private val frameCb = object : android.view.Choreographer.FrameCallback {
+            override fun doFrame(frameTimeNs: Long) {
+                if (!springActive) return
+                val dt = if (lastFrameNs == 0L) 1f / 60f else
+                    ((frameTimeNs - lastFrameNs) / 1e9f).coerceIn(0.001f, 0.05f)
+                lastFrameNs = frameTimeNs
+                // semi-implicit Euler, substep for stiffness 1000
+                var remain = dt
+                while (remain > 0f) {
+                    val h = minOf(remain, 1f / 240f); remain -= h
+                    val acc = -1000f * (springCenter - springTarget) -
+                        2f * 31.62f * springVel
+                    springVel += acc * h; springCenter += springVel * h
+                    val pAcc = -1000f * (press - pressTarget) -
+                        2f * 31.62f * pressVel
+                    pressVel += pAcc * h; press += pressVel * h
+                    val sTarget = 1f + 0.18f * press.coerceIn(0f, 1f)
+                    val sAcc = -250f * (scaleCur - sTarget) -
+                        2f * 0.65f * 15.81f * scaleVel
+                    scaleVel += sAcc * h; scaleCur += scaleVel * h
+                }
+                pillMagnify = scaleCur
+                // velocity stretch (Kyant layerBlock, capped small)
+                val vNorm = (springVel / 3000f).coerceIn(-0.15f, 0.15f)
+                val baseW = pillBaseW()
+                if (baseW > 0f) {
+                    pillW = baseW / (1f - vNorm * 0.75f)
+                    pillScaleY = 1f - vNorm * 0.25f
+                }
+                pillLeft = springCenter - pillW / 2f
+                pillDrawable?.pressProgress = press.coerceIn(0f, 1f)
+                pillDrawable?.setBackdropOffset(pillLeftPx(), pillTopPx())
+                invalidate()
+                val settled = kotlin.math.abs(springCenter - springTarget) < 0.5f &&
+                    kotlin.math.abs(springVel) < 8f &&
+                    kotlin.math.abs(press - pressTarget) < 0.01f &&
+                    kotlin.math.abs(scaleCur - (1f + 0.18f * pressTarget)) < 0.005f
+                if (settled && !dragging) {
+                    springActive = false; lastFrameNs = 0L
+                    pillLeft = springTarget - pillW / 2f
+                    invalidate()
+                } else {
+                    android.view.Choreographer.getInstance().postFrameCallback(this)
+                }
+            }
+        }
+        private fun pillBaseW(): Float {
+            val n = if (tabIndices.isEmpty()) childCount else tabIndices.size
+            if (n == 0 || pillTargetPos < 0) return pillW
+            return getChildAt(tabChildIndex(pillTargetPos.coerceIn(0, n - 1)))
+                .width.toFloat()
+        }
+        private fun startSpring() {
+            if (!springActive) {
+                springActive = true; lastFrameNs = 0L
+                android.view.Choreographer.getInstance().postFrameCallback(frameCb)
+            }
+        }
         private var lastDragX = 0f
         private val touchSlop = ViewConfiguration.get(ctx).scaledTouchSlop
 
@@ -1955,21 +2027,13 @@ object GlassDock {
         /** 药丸中心跟手指,夹在首末条目中心之间,速度拉伸。 */
         private fun dragPillTo(centerX: Float, velocity: Float) {
             if (childCount == 0) return
-            animator?.cancel()
             val n = if (tabIndices.isEmpty()) childCount else tabIndices.size
             val first = childCenter(0)
             val last = childCenter(n - 1)
-            val cx = centerX.coerceIn(minOf(first, last), maxOf(first, last))
-            val baseW = getChildAt(tabChildIndex(pillTargetPos.coerceIn(0, n - 1))).width.toFloat()
-            pillMagnify = 1.16f // 酷安式:拖动中药丸放大折射
-            val stretch = (kotlin.math.abs(velocity) * 0.35f)
-                .coerceAtMost(baseW * 0.35f)
-            pillW = baseW + stretch
-            pillLeft = cx - pillW / 2f
-            pillScaleY = 1f - (stretch / baseW.coerceAtLeast(1f)) * 0.18f
-            pillDrawable?.setBackdropOffset(pillLeftPx(), pillTopPx())
-            onDragHighlight?.invoke(nearestPos(cx))
-            invalidate()
+            springTarget = centerX.coerceIn(minOf(first, last), maxOf(first, last))
+            pressTarget = 1f
+            startSpring()
+            onDragHighlight?.invoke(nearestPos(springTarget))
         }
 
         override fun onInterceptTouchEvent(e: MotionEvent): Boolean {
@@ -2042,35 +2106,27 @@ object GlassDock {
             if (!animate || pillW <= 0f) {
                 pillMagnify = 1f
                 animator?.cancel()
+                springActive = false; springVel = 0f
+                press = 0f; pressTarget = 0f; scaleCur = 1f
+                springCenter = tL + tW / 2f; springTarget = springCenter
                 pillLeft = tL; pillTop = tT; pillW = tW; pillH = tH
                 pillScaleY = 1f
                 pillDrawable?.setBackdropOffset(pillLeftPx(), pillTopPx())
                 invalidate()
                 return
             }
-            val sL = pillLeft; val sW = pillW
-            val dist = kotlin.math.abs(tL - sL)
-            animator?.cancel()
-            animator = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 430
-                interpolator = OvershootInterpolator(0.85f)
-                addUpdateListener { va ->
-                    val f = va.animatedValue as Float
-                    val fc = f.coerceIn(0f, 1f)
-                    pillLeft = sL + (tL - sL) * f
-                    // 途中拉伸:速度越快药丸越长,像液体被拽
-                    val stretch = kotlin.math.sin(fc * Math.PI).toFloat() *
-                        (dist * 0.22f).coerceAtMost(tW * 0.45f)
-                    pillW = sW + (tW - sW) * fc + stretch
-                    pillTop = tT; pillH = tH
-                    // 纵向 squash:途中压扁、落定过冲时胀起
-                    pillScaleY = 1f - kotlin.math.sin(fc * Math.PI).toFloat() * 0.06f
-                    pillMagnify = 1.16f - 0.16f * fc
-                    pillDrawable?.setBackdropOffset(pillLeftPx(), pillTopPx())
-                    invalidate()
-                }
-                start()
-            }
+            // Kyant animateToValue: press, spring to target,
+            // release press when settled (frameCb pressTarget
+            // flips via postDelayed-free settle check below)
+            if (springCenter == 0f) springCenter = pillLeft + pillW / 2f
+            springTarget = tL + tW / 2f
+            pillTop = tT; pillH = tH
+            pressTarget = 1f
+            startSpring()
+            // release press after value mostly arrives
+            postDelayed({
+                if (!dragging) { pressTarget = 0f; startSpring() }
+            }, 180)
         }
 
         override fun onLayout(
@@ -2110,7 +2166,7 @@ object GlassDock {
         }
 
         override fun onDetachedFromWindow() {
-            animator?.cancel()
+            animator?.cancel(); springActive = false
             super.onDetachedFromWindow()
         }
     }
@@ -2161,6 +2217,8 @@ object GlassDock {
 
         /** 背景亮度 0..1:文字对比度自适应+shader 用。 */
         @Volatile var bendScale = 1f
+        /** Kyant pressProgress:0 idle,1 pressed/dragging. */
+        @Volatile var pressProgress = 0f
         @Volatile var brightFactor = 0.5f
             private set
         /** 采样平均色(v0.2.8 环境色映射):表面极淡映射环境色。 */
@@ -2258,10 +2316,16 @@ object GlassDock {
                 shader.setFloatUniform("radius", radius)
                 // 折射只在边缘带内(v0.2.8):带宽约 14dp,带内
                 // 最大弯折约 10dp,中心零偏移保持通透清晰
-                shader.setFloatUniform("bendPx", density * 22f * bendScale)
-                shader.setFloatUniform("caPx", density * 1.4f)
-                shader.setFloatUniform("edgeBandPx", density * 14f)
+                // Kyant LiquidBottomTabs: capsule lens(24dp,24dp);
+                // pill lens(10dp,14dp) scaled by pressProgress
+                val pp = pressProgress.coerceIn(0f, 1f)
+                shader.setFloatUniform("bendPx",
+                    density * (if (isPill) 6f + 14f * pp else 24f) * bendScale)
+                shader.setFloatUniform("caPx", density * (if (isPill) 2.5f * pp else 0.8f))
+                shader.setFloatUniform("edgeBandPx",
+                    density * (if (isPill) 8f + 8f * pp else 24f))
                 shader.setFloatUniform("pillBoost", if (isPill) 1f else 0f)
+                shader.setFloatUniform("press", pp)
                 shader.setFloatUniform("bright", brightFactor)
                 shader.setFloatUniform("envColor", envR, envG, envB)
                 // 随动高光相位:秒,取模防 float 精度漂移
@@ -2313,15 +2377,15 @@ object GlassDock {
                 )
                 canvas.drawBitmap(bmp, src, rect, backdropPaint)
             } else {
-                clipPaint.color = if (isPill) Color.argb(210, 255, 255, 255)
+                clipPaint.color = if (isPill) Color.argb(40, 255, 255, 255)
                     else Color.argb(110, 28, 32, 44)
                 canvas.drawRect(rect, clipPaint)
             }
             // 透光渐变:上部更亮,下部更透
             tintPaint.shader = LinearGradient(
                 rect.left, rect.top, rect.left, rect.bottom,
-                Color.argb(if (isPill) 170 else 80, 255, 255, 255),
-                Color.argb(if (isPill) 110 else 50, 255, 255, 255),
+                Color.argb(if (isPill) 36 else 28, 255, 255, 255),
+                Color.argb(if (isPill) 20 else 14, 255, 255, 255),
                 Shader.TileMode.CLAMP
             )
             canvas.drawRect(rect, tintPaint)
@@ -2397,6 +2461,11 @@ object GlassDock {
              * 浅 tint+亮度下限防黑坨。
              */
             private const val AGSL_LIQUID_GLASS = """
+                // Optics ported from Kyant0/AndroidLiquidGlass
+                // (Apache-2.0) Backdrop lens shader: SDF-gradient
+                // normal + circleMap height profile + 7-tap
+                // dispersion. Adapted: no blur (clear centre per
+                // spec), alpha/tint lowered so it is not frosted.
                 uniform shader backdrop;
                 uniform float2 size;
                 uniform float2 origin;
@@ -2410,62 +2479,96 @@ object GlassDock {
                 uniform float3 envColor;
                 uniform float time;
                 uniform float pillBoost;
+                uniform float press;
+
+                float sdRoundRect(float2 coord, float2 halfSize, float r) {
+                    float2 q = abs(coord) - (halfSize - float2(r));
+                    return length(max(q, float2(0.0)))
+                        + min(max(q.x, q.y), 0.0) - r;
+                }
+                float2 gradSd(float2 coord, float2 halfSize, float r) {
+                    float2 q = abs(coord) - (halfSize - float2(r));
+                    if (q.x >= 0.0 || q.y >= 0.0) {
+                        return sign(coord) * normalize(max(q, float2(0.0)));
+                    }
+                    float gx = step(q.y, q.x);
+                    return sign(coord) * float2(gx, 1.0 - gx);
+                }
+                float circleMap(float x) {
+                    return 1.0 - sqrt(max(1.0 - x * x, 0.0));
+                }
+                half3 sampleAt(float2 sp) {
+                    float2 bp = (sp - origin + offset) / downscale;
+                    return backdrop.eval(bp).rgb;
+                }
 
                 half4 main(float2 fragCoord) {
                     float2 p = fragCoord - origin;
-                    float2 c = size * 0.5;
-                    float2 q = abs(p - c) - (c - radius);
-                    float sd = length(max(q, float2(0.0)))
-                        + min(max(q.x, q.y), 0.0) - radius;
+                    float2 halfSize = size * 0.5;
+                    float2 centered = p - halfSize;
+                    float sd = sdRoundRect(centered, halfSize, radius);
                     float distIn = max(-sd, 0.0);
-                    // 边缘带:中心 0,贴边 1。折射/色散/不透明度
-                    // 全部只在带内发生,中心真通透(iOS 透镜感)
                     float edge = 1.0 - smoothstep(0.0, edgeBandPx, distIn);
-                    float edgeCurve = pow(edge, 1.35);
-                    float2 dir = (p - c) / max(size, float2(1.0));
-                    float dl = length(dir);
-                    dir = dl > 0.001 ? dir / dl : float2(0.0, -1.0);
-                    // 透镜弯折:越靠边采样越向中心拉,边缘内容
-                    // 被放大挤压,这是液态玻璃的灵魂
-                    float2 sp = fragCoord - dir * bendPx * edgeCurve;
-                    float ca = caPx * edge * edge;
-                    float2 bp = (sp - origin + offset) / downscale;
-                    float2 bca = dir * ca / downscale;
+                    // Kyant: displacement = circleMap(1 - dist/height)
+                    // * amount, sampled inward along SDF normal.
+                    float t = clamp(distIn / max(edgeBandPx, 1.0), 0.0, 1.0);
+                    float d = circleMap(1.0 - t) * bendPx;
+                    float gradRadius = min(radius * 1.5,
+                        min(halfSize.x, halfSize.y));
+                    float2 grad = gradSd(centered, halfSize, gradRadius);
+                    float2 sp = fragCoord - d * grad;
                     half3 col;
-                    col.r = backdrop.eval(bp + bca).r;
-                    col.g = backdrop.eval(bp).g;
-                    col.b = backdrop.eval(bp - bca).b;
+                    if (caPx > 0.01) {
+                        // Kyant 7-tap dispersion weights
+                        float2 disp = grad * caPx * edge
+                            * ((centered.x * centered.y)
+                               / max(halfSize.x * halfSize.y, 1.0));
+                        col = half3(0.0);
+                        half3 c1 = sampleAt(sp + disp);
+                        col.r += c1.r / 3.5;
+                        half3 c2 = sampleAt(sp + disp * 0.6667);
+                        col.r += c2.r / 3.5; col.g += c2.g / 7.0;
+                        half3 c3 = sampleAt(sp + disp * 0.3333);
+                        col.r += c3.r / 3.5; col.g += c3.g / 3.5;
+                        col.b += c3.b / 7.0;
+                        half3 c4 = sampleAt(sp);
+                        col.g += c4.g / 3.5;
+                        half3 c5 = sampleAt(sp - disp * 0.3333);
+                        col.g += c5.g / 3.5; col.b += c5.b / 3.0;
+                        half3 c6 = sampleAt(sp - disp * 0.6667);
+                        col.b += c6.b / 3.0;
+                        half3 c7 = sampleAt(sp - disp);
+                        col.r += c7.r / 7.0; col.b += c7.b / 3.0;
+                    } else {
+                        col = sampleAt(sp);
+                    }
+                    // vibrancy: saturation 1.5 (Kyant), no brightness lift
                     half luma = dot(col, half3(0.299, 0.587, 0.114));
-                    col = mix(half3(luma), col, half(1.28));
-                    col *= half(1.04);
+                    col = mix(half3(luma), col, half(1.5));
                     float v = clamp(p.y / max(size.y, 1.0), 0.0, 1.0);
-                    // 极淡环境色:边缘略强
-                    col = mix(col, half3(envColor),
-                        half(0.03 + 0.10 * edge));
-                    // tint:胶囊中心几乎不混(通透),药丸混白提亮
-                    half3 tintTarget = half3(0.97, 0.98, 1.0);
+                    // surface tint: Kyant container 0.4 is frosted;
+                    // clear spec -> near-zero centre, slight edge.
+                    // Pill idle = Kyant 0.10 black/white surface.
+                    half3 tintTarget = bright > 0.5
+                        ? half3(1.0) : half3(0.05);
                     float tintAmt = mix(
-                        0.04 + 0.12 * edge + 0.02 * pow(1.0 - v, 2.5),
-                        0.20 + 0.14 * edge,
+                        0.02 + 0.10 * edge,
+                        mix(0.10, 0.03, press) + 0.08 * edge,
                         pillBoost);
                     col = mix(col, tintTarget, half(tintAmt));
-                    // 随动白色高光:亮斑沿轮廓漂移,约 8 秒一圈
-                    float ang = atan(dir.y, dir.x);
-                    float drift = pow(max(cos(ang - time * 0.8), 0.0), 3.0);
-                    float rim = smoothstep(5.0, 0.0, abs(sd + 1.5));
-                    col += half(rim * (0.16 + 0.42 * drift));
-                    col += half(edgeCurve * drift * 0.18);
-                    // 顶部镜面+底部厚度阴影
-                    col += half(pow(clamp(1.0 - v, 0.0, 1.0), 3.0) * 0.08);
-                    col -= half(pow(v, 3.0) * 0.04);
-                    // alpha:中心低=真实内容直接透出,边缘高=
-                    // 折射层显形;药丸整体更高更实
+                    // Kyant Highlight.Default: angle-faded rim,
+                    // intensity = |dot(grad, lightDir)|^falloff,
+                    // only within ~1.5px of edge. Light from top.
+                    float rim = smoothstep(2.0, 0.0, abs(sd + 1.0));
+                    float hl = pow(abs(dot(grad, float2(0.0, -1.0))), 2.0);
+                    col += half(rim * hl * mix(0.35, 0.55, press));
+                    col += half(pow(clamp(1.0 - v, 0.0, 1.0), 3.0) * 0.04);
+                    // alpha: clear centre (real content shows sharp),
+                    // refractive edge opaque enough to read as glass
                     float alpha = mix(
-                        mix(0.10, 0.72, edgeCurve),
-                        mix(0.36, 0.84, edgeCurve),
+                        mix(0.30, 0.88, pow(edge, 1.5)),
+                        mix(mix(0.22, 0.38, press), 0.92, pow(edge, 1.5)),
                         pillBoost);
-                    // AGSL 输出须预乘 alpha:旧版未预乘,中心
-                    // alpha=0.2 仍按全色叠加=实心灰坨(v0.3.2修)
                     half3 pc = clamp(col, half3(0.0), half3(1.0))
                         * half(alpha);
                     return half4(pc, half(alpha));
@@ -2628,7 +2731,7 @@ object GlassDock {
             tv.background = null
             tv.typeface = if (i == pos) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
             val target = if (i == pos) 1.07f else 1f
-            tv.animate().cancel(); tv.animate().scaleX(target).scaleY(target).setDuration(260).setInterpolator(OvershootInterpolator(1.2f)).start()
+            tv.animate().cancel(); tv.animate().scaleX(target).scaleY(target).setDuration(220).setInterpolator(DecelerateInterpolator()).start()
         }
         cap.movePillTo(pos, animate && changed)
         applyTextContrast()

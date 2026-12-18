@@ -26,6 +26,7 @@ import android.text.TextUtils
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.animation.DecelerateInterpolator
+import android.view.animation.OvershootInterpolator
 import android.view.Choreographer
 import android.view.ViewConfiguration
 import android.view.View
@@ -344,6 +345,7 @@ object GlassDock {
 
     /** 当前是否主 tab 页(v0.2.6):二级页藏胶囊、播放条贴底。 */
     @Volatile private var mainPageVisible = true
+    @Volatile private var lastVisibilityChangeMs = 0L
     private val attempts = AtomicInteger(0)
     private val gaveUp = AtomicBoolean(false)
     private val warnedOnce = AtomicBoolean(false)
@@ -412,11 +414,13 @@ object GlassDock {
         // 主 tab 页显隐(v0.2.6 用户要求:二级页不要胶囊):
         // XTingMainFragment 自行声明 onFragmentPause/Resume,
         // 进二级页 pause、回主 tab resume,信号干净有界
+        // v0.3.6 同步执行:post 延一帧会让原容器与胶囊同占流内
+        // 一帧,胶囊被顶高再落下=返回弹一下。hook 在主线程直接跑。
         n += HookUtil.hook(cl, CLS_MAIN_FRAGMENT, "onFragmentPause", 0, after = {
-            mainHandler.post { setMainPageVisible(false, "onFragmentPause") }
+            runOnMain { setMainPageVisible(false, "onFragmentPause") }
         })
         n += HookUtil.hook(cl, CLS_MAIN_FRAGMENT, "onFragmentResume", 0, after = {
-            mainHandler.post { setMainPageVisible(true, "onFragmentResume") }
+            runOnMain { setMainPageVisible(true, "onFragmentResume") }
         })
         // v0.3.0 二级页显隐镜像:BottomTabView 自行重写
         // setVisibility(I)(反编译确认),宿主进二级页藏底栏、
@@ -436,7 +440,7 @@ object GlassDock {
                 return@hook
             }
             val vis = (param.args.getOrNull(0) as? Number)?.toInt() ?: return@hook
-            mainHandler.post {
+            runOnMain {
                 if (vis == View.VISIBLE) {
                     setMainPageVisible(true, "BottomTabView.setVisibility(VISIBLE)")
                     // 宿主刚把原容器显出来,压回去,位置是胶囊的
@@ -456,9 +460,15 @@ object GlassDock {
      * 归零贴底;回主 tab 恢复胶囊+播放条上移。防抖:状态没变
      * 零操作;日志记录显隐原因。
      */
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) block()
+        else mainHandler.post(block)
+    }
+
     private fun setMainPageVisible(visible: Boolean, reason: String) {
         if (mainPageVisible == visible && capsule != null) return
         mainPageVisible = visible
+        lastVisibilityChangeMs = SystemClock.uptimeMillis()
         val cap = capsule ?: return
         cap.visibility = if (visible) View.VISIBLE else View.GONE
         if (visible) {
@@ -488,8 +498,11 @@ object GlassDock {
         if (root != null) {
             reposition(root)
             if (visible) {
-                captureBackdrop(root)
+                // v0.3.6 返回过渡期不做整窗采样(卡顿源),落定后补采
                 scheduleHighlightLoop(root)
+                mainHandler.postDelayed({
+                    if (mainPageVisible && capsule != null) captureBackdrop(root)
+                }, 420)
             }
         }
         KuLog.i(
@@ -1609,7 +1622,9 @@ object GlassDock {
                 frameCount++
                 if (!mainPageVisible || !cap.isShown) {
                     if (frameCount % 30 == 0) checkMainPage(root)
-                } else if (frameSkip <= 0 || frameCount % (frameSkip + 1) == 0) {
+                } else if (SystemClock.uptimeMillis() - lastVisibilityChangeMs < 380) {
+                    // 页面过渡动画期间停采,别跟宿主抢帧
+                } else if (frameCount % (2 + frameSkip) == 0) {
                     captureBackdrop(root)
                     glassDrawable?.invalidateSelf()
                     pillDrawable?.invalidateSelf()
@@ -1666,12 +1681,14 @@ object GlassDock {
                 offX.toFloat(), offY.toFloat(),
                 (offX + cap.width).toFloat(), (offY + cap.height).toFloat()
             )
-            val prevVisibility = cap.visibility
-            cap.visibility = View.INVISIBLE
+            // v0.3.6 用 alpha 藏胶囊采样:setVisibility 每帧触发
+            // invalidate+requestLayout,是滚动/返回卡顿主因
+            val prevAlpha = cap.alpha
+            cap.alpha = 0f
             try {
                 source.draw(canvas)
             } finally {
-                cap.visibility = prevVisibility
+                cap.alpha = prevAlpha
                 canvas.restore()
             }
             val old = lastBackdrop
@@ -1706,8 +1723,8 @@ object GlassDock {
         captureCostEma = if (captureCostEma == 0f) cost
             else captureCostEma * 0.9f + cost * 0.1f
         val newSkip = when {
-            captureCostEma > 14f -> 3
-            captureCostEma > 7f -> 1
+            captureCostEma > 10f -> 3
+            captureCostEma > 5f -> 1
             else -> 0
         }
         if (newSkip != frameSkip) {
@@ -2035,8 +2052,8 @@ object GlassDock {
             val dist = kotlin.math.abs(tL - sL)
             animator?.cancel()
             animator = ValueAnimator.ofFloat(0f, 1f).apply {
-                duration = 300
-                interpolator = DecelerateInterpolator(1.6f)
+                duration = 430
+                interpolator = OvershootInterpolator(0.85f)
                 addUpdateListener { va ->
                     val f = va.animatedValue as Float
                     val fc = f.coerceIn(0f, 1f)
@@ -2241,9 +2258,9 @@ object GlassDock {
                 shader.setFloatUniform("radius", radius)
                 // 折射只在边缘带内(v0.2.8):带宽约 14dp,带内
                 // 最大弯折约 10dp,中心零偏移保持通透清晰
-                shader.setFloatUniform("bendPx", density * 16f * bendScale)
-                shader.setFloatUniform("caPx", density * 2.2f)
-                shader.setFloatUniform("edgeBandPx", density * 18f)
+                shader.setFloatUniform("bendPx", density * 22f * bendScale)
+                shader.setFloatUniform("caPx", density * 1.4f)
+                shader.setFloatUniform("edgeBandPx", density * 14f)
                 shader.setFloatUniform("pillBoost", if (isPill) 1f else 0f)
                 shader.setFloatUniform("bright", brightFactor)
                 shader.setFloatUniform("envColor", envR, envG, envB)
@@ -2345,8 +2362,8 @@ object GlassDock {
             strokePaint.strokeWidth = density * 1.1f
             strokePaint.shader = LinearGradient(
                 rect.left, rect.top, rect.left, rect.bottom,
-                Color.argb(245, 255, 255, 255),
-                Color.argb(120, 255, 255, 255),
+                Color.argb(150, 255, 255, 255),
+                Color.argb(60, 255, 255, 255),
                 Shader.TileMode.CLAMP
             )
             canvas.drawRoundRect(rect, radius, radius, strokePaint)
@@ -2356,7 +2373,7 @@ object GlassDock {
             }
             strokePaint.strokeWidth = density * 0.6f
             strokePaint.shader = null
-            strokePaint.color = Color.argb(130, 255, 255, 255)
+            strokePaint.color = Color.argb(65, 255, 255, 255)
             canvas.drawRoundRect(inner, radius, radius, strokePaint)
         }
 
@@ -2428,24 +2445,24 @@ object GlassDock {
                     // tint:胶囊中心几乎不混(通透),药丸混白提亮
                     half3 tintTarget = half3(0.97, 0.98, 1.0);
                     float tintAmt = mix(
-                        0.08 + 0.16 * edge + 0.03 * pow(1.0 - v, 2.5),
-                        0.42 + 0.20 * edge,
+                        0.04 + 0.12 * edge + 0.02 * pow(1.0 - v, 2.5),
+                        0.20 + 0.14 * edge,
                         pillBoost);
                     col = mix(col, tintTarget, half(tintAmt));
                     // 随动白色高光:亮斑沿轮廓漂移,约 8 秒一圈
                     float ang = atan(dir.y, dir.x);
                     float drift = pow(max(cos(ang - time * 0.8), 0.0), 3.0);
                     float rim = smoothstep(5.0, 0.0, abs(sd + 1.5));
-                    col += half(rim * (0.30 + 0.60 * drift));
+                    col += half(rim * (0.16 + 0.42 * drift));
                     col += half(edgeCurve * drift * 0.18);
                     // 顶部镜面+底部厚度阴影
-                    col += half(pow(clamp(1.0 - v, 0.0, 1.0), 3.0) * 0.14);
+                    col += half(pow(clamp(1.0 - v, 0.0, 1.0), 3.0) * 0.08);
                     col -= half(pow(v, 3.0) * 0.04);
                     // alpha:中心低=真实内容直接透出,边缘高=
                     // 折射层显形;药丸整体更高更实
                     float alpha = mix(
-                        mix(0.16, 0.80, edgeCurve),
-                        mix(0.70, 0.92, edgeCurve),
+                        mix(0.10, 0.72, edgeCurve),
+                        mix(0.36, 0.84, edgeCurve),
                         pillBoost);
                     // AGSL 输出须预乘 alpha:旧版未预乘,中心
                     // alpha=0.2 仍按全色叠加=实心灰坨(v0.3.2修)
@@ -2601,7 +2618,7 @@ object GlassDock {
         if (pill == null) {
             pill = LiquidGlassDrawable(
                 cap.context.resources.displayMetrics.density, isPill = true
-            ).apply { bendScale = 1.7f }
+            ).apply { bendScale = 1.25f }
             pillDrawable = pill
             lastBackdrop?.let { pill.setBackdrop(it, cap.pillLeftPx(), cap.pillTopPx()) }
         }
@@ -2611,7 +2628,7 @@ object GlassDock {
             tv.background = null
             tv.typeface = if (i == pos) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
             val target = if (i == pos) 1.07f else 1f
-            tv.animate().cancel(); tv.scaleX = target; tv.scaleY = target
+            tv.animate().cancel(); tv.animate().scaleX(target).scaleY(target).setDuration(260).setInterpolator(OvershootInterpolator(1.2f)).start()
         }
         cap.movePillTo(pos, animate && changed)
         applyTextContrast()

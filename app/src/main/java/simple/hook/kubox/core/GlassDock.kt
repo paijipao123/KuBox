@@ -195,6 +195,13 @@ import java.util.concurrent.atomic.AtomicInteger
  *    折射不出东西。改采样窗口上移一整个播放条+胶囊高,
  *    截列表滚动内容当 backdrop,中心 alpha 提到能看见
  *    折射内容但 tint 仍近零(不毛)。
+ * v0.3.9 五层材质(用户 HTML 调试台定参:圆角28/高54/斜面14/
+ * 按压1.11x1.33/上浮3/模糊6/药丸模糊比0.42/折射18/药丸折射
+ * 倍率1.15/色散0.20/饱和172%/回位弹簧185·ζ0.68/跟手·按压300):
+ * 低清采样两遍盒模糊预柔化(中心柔、边缘清),SDF 折射
+ * smoothstep 衰减+圆角强直边弱,色散只四角,自适应极淡 tint,
+ * 顶部宽高光随药丸走+Fresnel rim+底部内阴影+外软投影,药丸
+ * 独立材质(更透、折射更强、模糊更轻)。
  */
 object GlassDock {
 
@@ -340,6 +347,10 @@ object GlassDock {
     private var captureCostEma = 0f
     private var reuseBmp: Bitmap? = null
     private var reuseCanvas: Canvas? = null
+    /** v0.3.9 预模糊 backdrop(与 reuseBmp 同尺寸,复用不新建)。 */
+    private var blurBmp: Bitmap? = null
+    private var blurPixels: IntArray? = null
+    private var blurTmp: IntArray? = null
     private val capLocArr = IntArray(2)
     private val rootLocArr = IntArray(2)
     private var captureSeq = 0
@@ -1733,15 +1744,20 @@ object GlassDock {
                 cap.alpha = prevAlpha
                 canvas.restore()
             }
+            // v0.3.9 五层之一:低清采样两遍可分离盒模糊预柔化。
+            // 模糊半径按 EMA 降级(卡就减半径,保帧率优先)。
+            val blurred = blurBackdrop(bmp, cap.context)
             val old = lastBackdrop
             lastBackdrop = bmp
             captureSeq++
-            // 亮度/环境色统计每 30 帧算一次,其余帧只换图
-            if (captureSeq % 30 == 1 || old !== bmp) glass.setBackdrop(bmp, 0, 0)
-            else glass.invalidateSelf()
+            if (captureSeq % 30 == 1 || old !== bmp) {
+                glass.setBackdrop(bmp, 0, 0, blurred)
+            } else {
+                glass.setBackdrop(bmp, 0, 0, blurred)
+            }
             // 选中药丸共用采样:偏移为药丸在胶囊内的位置
             pillDrawable?.let { pill ->
-                pill.setBackdrop(bmp, cap.pillLeftPx(), cap.pillTopPx())
+                pill.setBackdrop(bmp, cap.pillLeftPx(), cap.pillTopPx(), blurred)
             }
             if (captureSeq % 30 == 1) {
                 // 亮度/环境色只算上半区(真正当 backdrop 的列表
@@ -1786,6 +1802,89 @@ object GlassDock {
         if (newSkip != frameSkip) {
             frameSkip = newSkip
             KuLog.i(TAG, "实时采样耗时EMA=${captureCostEma}ms,隔帧=$frameSkip")
+        }
+    }
+
+    /**
+     * v0.3.9 预模糊:对降采样图做两遍可分离盒模糊(横+纵 x2,
+     * 近似高斯)。blur=6(调试台定参)换算到采样图半径,EMA
+     * 超阈自动减半径。像素数组复用,零每帧分配。失败返回原图。
+     */
+    private fun blurBackdrop(src: Bitmap, ctx: Context): Bitmap {
+        return try {
+            val w = src.width; val h = src.height
+            var dst = blurBmp
+            if (dst == null || dst.isRecycled || dst.width != w || dst.height != h) {
+                dst = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                blurBmp = dst
+            }
+            val n = w * h
+            var px = blurPixels
+            if (px == null || px.size < n) { px = IntArray(n); blurPixels = px }
+            var tmp = blurTmp
+            if (tmp == null || tmp.size < n) { tmp = IntArray(n); blurTmp = tmp }
+            src.getPixels(px, 0, w, 0, 0, w, h)
+            val density = ctx.resources.displayMetrics.density
+            var radius = (6f * density / CAPTURE_DOWNSCALE * 0.5f).toInt()
+            if (captureCostEma > 10f) radius = (radius / 2).coerceAtLeast(1)
+            else if (captureCostEma > 5f) radius = (radius * 3 / 4).coerceAtLeast(1)
+            radius = radius.coerceIn(1, 8)
+            repeat(2) {
+                boxBlurPass(px, tmp, w, h, radius, horizontal = true)
+                boxBlurPass(tmp, px, w, h, radius, horizontal = false)
+            }
+            dst.setPixels(px, 0, w, 0, 0, w, h)
+            dst
+        } catch (t: Throwable) {
+            src
+        }
+    }
+
+    /** 一遍盒模糊(滑动窗口求和,O(n) 与半径无关)。 */
+    private fun boxBlurPass(
+        src: IntArray, dst: IntArray, w: Int, h: Int,
+        radius: Int, horizontal: Boolean
+    ) {
+        val win = radius * 2 + 1
+        if (horizontal) {
+            for (y in 0 until h) {
+                val row = y * w
+                var sr = 0; var sg = 0; var sb = 0; var sa = 0
+                for (i in -radius..radius) {
+                    val c = src[row + i.coerceIn(0, w - 1)]
+                    sa += c ushr 24; sr += (c shr 16) and 0xFF
+                    sg += (c shr 8) and 0xFF; sb += c and 0xFF
+                }
+                for (x in 0 until w) {
+                    dst[row + x] = (sa / win shl 24) or (sr / win shl 16) or
+                        (sg / win shl 8) or (sb / win)
+                    val outC = src[row + (x - radius).coerceIn(0, w - 1)]
+                    val inC = src[row + (x + radius + 1).coerceIn(0, w - 1)]
+                    sa += (inC ushr 24) - (outC ushr 24)
+                    sr += ((inC shr 16) and 0xFF) - ((outC shr 16) and 0xFF)
+                    sg += ((inC shr 8) and 0xFF) - ((outC shr 8) and 0xFF)
+                    sb += (inC and 0xFF) - (outC and 0xFF)
+                }
+            }
+        } else {
+            for (x in 0 until w) {
+                var sr = 0; var sg = 0; var sb = 0; var sa = 0
+                for (i in -radius..radius) {
+                    val c = src[i.coerceIn(0, h - 1) * w + x]
+                    sa += c ushr 24; sr += (c shr 16) and 0xFF
+                    sg += (c shr 8) and 0xFF; sb += c and 0xFF
+                }
+                for (y in 0 until h) {
+                    dst[y * w + x] = (sa / win shl 24) or (sr / win shl 16) or
+                        (sg / win shl 8) or (sb / win)
+                    val outC = src[(y - radius).coerceIn(0, h - 1) * w + x]
+                    val inC = src[(y + radius + 1).coerceIn(0, h - 1) * w + x]
+                    sa += (inC ushr 24) - (outC ushr 24)
+                    sr += ((inC shr 16) and 0xFF) - ((outC shr 16) and 0xFF)
+                    sg += ((inC shr 8) and 0xFF) - ((outC shr 8) and 0xFF)
+                    sb += (inC and 0xFF) - (outC and 0xFF)
+                }
+            }
         }
     }
 
@@ -2022,6 +2121,7 @@ object GlassDock {
         fun tabChildIndex(pos: Int): Int =
             tabIndices.getOrElse(pos) { pos }
         private var pillMagnify = 1f
+        private var pillMagnifyX = 1f
         private var pressCur = 0f
         private val shadowPaint = Paint(Paint.ANTI_ALIAS_FLAG)
         // Kyant DampedDragAnimation springs (Compose spring()):
@@ -2048,19 +2148,24 @@ object GlassDock {
                 var remain = dt
                 while (remain > 0f) {
                     val h = minOf(remain, 1f / 240f); remain -= h
-                    val acc = -1000f * (springCenter - springTarget) -
-                        2f * 31.62f * springVel
+                    // v0.3.9 调试台定参:拖动跟手刚度300(近临界),
+                    // 松手回位刚度185 ζ0.68(轻过冲 Duang),
+                    // 按压刚度300
+                    val k = if (dragging) 300f else 185f
+                    val zeta = if (dragging) 0.95f else 0.68f
+                    val acc = -k * (springCenter - springTarget) -
+                        2f * zeta * kotlin.math.sqrt(k) * springVel
                     springVel += acc * h; springCenter += springVel * h
-                    val pAcc = -1000f * (press - pressTarget) -
-                        2f * 31.62f * pressVel
+                    val pAcc = -300f * (press - pressTarget) -
+                        2f * 0.9f * 17.32f * pressVel
                     pressVel += pAcc * h; press += pressVel * h
-                    val sTarget = 1f + 0.34f * press.coerceIn(0f, 1f)
-                    val sAcc = -250f * (scaleCur - sTarget) -
-                        2f * 0.65f * 15.81f * scaleVel
-                    scaleVel += sAcc * h; scaleCur += scaleVel * h
+                    scaleCur = press.coerceIn(0f, 1f)
                 }
-                pillMagnify = scaleCur
+                // 按压形变定参:横1.11 纵1.33(纵向长高突出框外,
+                // 横向只放大一点,不膨胀成椭圆)
                 pressCur = press.coerceIn(0f, 1f)
+                pillMagnifyX = 1f + 0.11f * pressCur
+                pillMagnify = 1f + 0.33f * pressCur
                 // velocity stretch (Kyant layerBlock, capped small)
                 val vNorm = (springVel / 3000f).coerceIn(-0.15f, 0.15f)
                 val baseW = pillBaseW()
@@ -2075,8 +2180,7 @@ object GlassDock {
                 invalidate()
                 val settled = kotlin.math.abs(springCenter - springTarget) < 0.5f &&
                     kotlin.math.abs(springVel) < 8f &&
-                    kotlin.math.abs(press - pressTarget) < 0.01f &&
-                    kotlin.math.abs(scaleCur - (1f + 0.34f * pressTarget)) < 0.005f
+                    kotlin.math.abs(press - pressTarget) < 0.01f
                 if (settled && !dragging) {
                     springActive = false; lastFrameNs = 0L
                     pillLeft = springTarget - pillW / 2f
@@ -2234,7 +2338,7 @@ object GlassDock {
             val tW = child.width.toFloat()
             val tH = child.height.toFloat()
             if (!animate || pillW <= 0f) {
-                pillMagnify = 1f
+                pillMagnify = 1f; pillMagnifyX = 1f
                 animator?.cancel()
                 springActive = false; springVel = 0f
                 press = 0f; pressTarget = 0f; scaleCur = 1f
@@ -2284,26 +2388,27 @@ object GlassDock {
             if (pill != null && pillW > 0f && pillH > 0f) {
                 val density = resources.displayMetrics.density
                 // 按住上浮:水滴浮出框外,不是在框里放大
-                val floatY = -density * 6f * pressCur
+                val floatY = -density * 3f * pressCur
                 if (pressCur > 0.01f) {
                     shadowPaint.color = Color.argb(
                         (70 * pressCur).toInt(), 10, 14, 24
                     )
-                    val sw = pillW * pillMagnify
+                    val sw = pillW * pillMagnifyX
                     val sh = pillH * pillScaleY * pillMagnify
                     val cx = pillLeft + pillW / 2f
                     val cyS = pillTop + pillH / 2f + floatY + density * 7f
+                    val sr = minOf(density * 28f, sh / 2f)
                     canvas.drawRoundRect(
                         cx - sw / 2f, cyS - sh / 2f,
                         cx + sw / 2f, cyS + sh / 2f,
-                        sh / 2f, sh / 2f, shadowPaint
+                        sr, sr, shadowPaint
                     )
                 }
                 canvas.save()
                 canvas.translate(0f, floatY)
                 val cy = pillTop + pillH / 2f
                 canvas.scale(
-                    pillMagnify, pillScaleY * pillMagnify,
+                    pillMagnifyX, pillScaleY * pillMagnify,
                     pillLeft + pillW / 2f, cy
                 )
                 pill.setBounds(
@@ -2337,6 +2442,14 @@ object GlassDock {
     ) : Drawable() {
 
         @Volatile private var backdrop: Bitmap? = null
+        @Volatile private var backdropBlur: Bitmap? = null
+        /** 顶部宽高光横向位置 0..1,随药丸/拖动走。 */
+        @Volatile var specPos = 0.5f
+        private var cachedBmpShader: BitmapShader? = null
+        private var cachedBmpFor: Bitmap? = null
+        private var cachedBlurShader: BitmapShader? = null
+        private var cachedBlurFor: Bitmap? = null
+        private val innerRect = RectF()
         /** 本 drawable 在采样区域(胶囊)内的偏移(px),药丸用。 */
         @Volatile private var backdropOffsetX = 0
         @Volatile private var backdropOffsetY = 0
@@ -2346,7 +2459,7 @@ object GlassDock {
         private val backdropPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             isFilterBitmap = true
             colorFilter = ColorMatrixColorFilter(
-                ColorMatrix().apply { setSaturation(1.25f) }
+                ColorMatrix().apply { setSaturation(1.72f) }
             )
         }
         private val tintPaint = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -2391,8 +2504,12 @@ object GlassDock {
             envR = r; envG = g; envB = b; brightFactor = bright
         }
 
-        fun setBackdrop(bmp: Bitmap, offsetX: Int, offsetY: Int) {
+        fun setBackdrop(
+            bmp: Bitmap, offsetX: Int, offsetY: Int,
+            blurred: Bitmap? = null
+        ) {
             backdrop = bmp
+            backdropBlur = blurred ?: bmp
             backdropOffsetX = offsetX
             backdropOffsetY = offsetY
             invalidateSelf()
@@ -2424,10 +2541,22 @@ object GlassDock {
                 // 像素,真机胶囊整块发黑),坐标在 shader 内由
                 // origin/offset/downscale 显式算:胶囊本体 offset=0,
                 // 药丸 offset 为其在胶囊内位置
-                val bitmapShader = BitmapShader(
-                    bmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP
-                )
-                shader.setInputShader("backdrop", bitmapShader)
+                // BitmapShader 缓存复用,draw 内零分配
+                if (cachedBmpFor !== bmp || cachedBmpShader == null) {
+                    cachedBmpShader = BitmapShader(
+                        bmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP
+                    )
+                    cachedBmpFor = bmp
+                }
+                val blurBmp = backdropBlur?.takeIf { !it.isRecycled } ?: bmp
+                if (cachedBlurFor !== blurBmp || cachedBlurShader == null) {
+                    cachedBlurShader = BitmapShader(
+                        blurBmp, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP
+                    )
+                    cachedBlurFor = blurBmp
+                }
+                shader.setInputShader("backdrop", cachedBmpShader!!)
+                shader.setInputShader("backdropBlur", cachedBlurShader!!)
                 shader.setFloatUniform("size", rect.width(), rect.height())
                 shader.setFloatUniform("origin", rect.left, rect.top)
                 shader.setFloatUniform(
@@ -2442,12 +2571,16 @@ object GlassDock {
                 // 最大弯折约 10dp,中心零偏移保持通透清晰
                 // Kyant LiquidBottomTabs: capsule lens(24dp,24dp);
                 // pill lens(10dp,14dp) scaled by pressProgress
+                // 调试台定参:折射18 药丸倍率1.15 斜面14 色散0.20
                 val pp = pressProgress.coerceIn(0f, 1f)
                 shader.setFloatUniform("bendPx",
-                    density * (if (isPill) 8f + 16f * pp else 24f) * bendScale)
-                shader.setFloatUniform("caPx", density * (if (isPill) 2.5f * pp else 0.8f))
+                    density * (if (isPill) 18f * 1.15f * (0.55f + 0.45f * pp)
+                        else 18f) * bendScale)
+                shader.setFloatUniform("caPx",
+                    density * (if (isPill) 1.0f * pp else 0.4f))
                 shader.setFloatUniform("edgeBandPx",
-                    density * (if (isPill) 8f + 8f * pp else 24f))
+                    density * (if (isPill) 14f * (0.8f + 0.4f * pp) else 14f))
+                shader.setFloatUniform("specPos", specPos)
                 shader.setFloatUniform("pillBoost", if (isPill) 1f else 0f)
                 shader.setFloatUniform("press", pp)
                 shader.setFloatUniform("bright", brightFactor)
@@ -2475,7 +2608,8 @@ object GlassDock {
                 b.left + inset, b.top + inset,
                 b.right - inset, b.bottom - inset
             )
-            val radius = rect.height() / 2f
+            val radius = if (isPill) minOf(density * 28f, rect.height() / 2f)
+                else rect.height() / 2f
             path.reset()
             path.addRoundRect(rect, radius, radius, Path.Direction.CW)
 
@@ -2488,7 +2622,7 @@ object GlassDock {
             }
             // 降级配方:采样背景 1:1 透光(v0.2.8 中心通透清晰,
             // 不再放大模拟模糊)+极淡透光渐变+高光+内阴影
-            val bmp = backdrop
+            val bmp = backdropBlur?.takeIf { !it.isRecycled } ?: backdrop
             if (bmp != null && !bmp.isRecycled) {
                 // 药丸只取采样图中对应区域,胶囊取整图
                 val src = android.graphics.Rect(
@@ -2555,9 +2689,9 @@ object GlassDock {
                 Shader.TileMode.CLAMP
             )
             canvas.drawRoundRect(rect, radius, radius, strokePaint)
-            val inner = RectF(rect).apply {
+            val inner = innerRect.apply {
                 val i = density * 1.6f
-                left += i; top += i; right -= i; bottom -= i
+                set(rect.left + i, rect.top + i, rect.right - i, rect.bottom - i)
             }
             strokePaint.strokeWidth = density * 0.6f
             strokePaint.shader = null
@@ -2591,6 +2725,7 @@ object GlassDock {
                 // dispersion. Adapted: no blur (clear centre per
                 // spec), alpha/tint lowered so it is not frosted.
                 uniform shader backdrop;
+                uniform shader backdropBlur;
                 uniform float2 size;
                 uniform float2 origin;
                 uniform float2 offset;
@@ -2604,6 +2739,7 @@ object GlassDock {
                 uniform float time;
                 uniform float pillBoost;
                 uniform float press;
+                uniform float specPos;
 
                 float sdRoundRect(float2 coord, float2 halfSize, float r) {
                     float2 q = abs(coord) - (halfSize - float2(r));
@@ -2625,6 +2761,10 @@ object GlassDock {
                     float2 bp = (sp - origin + offset) / downscale;
                     return backdrop.eval(bp).rgb;
                 }
+                half3 sampleBlur(float2 sp) {
+                    float2 bp = (sp - origin + offset) / downscale;
+                    return backdropBlur.eval(bp).rgb;
+                }
 
                 half4 main(float2 fragCoord) {
                     float2 p = fragCoord - origin;
@@ -2636,7 +2776,12 @@ object GlassDock {
                     // Kyant: displacement = circleMap(1 - dist/height)
                     // * amount, sampled inward along SDF normal.
                     float t = clamp(distIn / max(edgeBandPx, 1.0), 0.0, 1.0);
-                    float d = circleMap(1.0 - t) * bendPx;
+                    // smoothstep 衰减防硬过渡;圆角大曲率处更强
+                    float corner = pow(abs(centered.x * centered.y)
+                        / max(halfSize.x * halfSize.y, 1.0), 0.7);
+                    float fall = 1.0 - smoothstep(0.0, 1.0, t);
+                    float d = circleMap(1.0 - t) * bendPx * fall
+                        * (0.72 + 0.55 * corner);
                     float gradRadius = min(radius * 1.5,
                         min(halfSize.x, halfSize.y));
                     float2 grad = gradSd(centered, halfSize, gradRadius);
@@ -2644,9 +2789,11 @@ object GlassDock {
                     half3 col;
                     if (caPx > 0.01) {
                         // Kyant 7-tap dispersion weights
+                        // 色散只留四角/高曲率,整边色散=彩虹描边
+                        float cs = (centered.x * centered.y)
+                            / max(halfSize.x * halfSize.y, 1.0);
                         float2 disp = grad * caPx * edge
-                            * ((centered.x * centered.y)
-                               / max(halfSize.x * halfSize.y, 1.0));
+                            * sign(cs) * pow(abs(cs), 1.6);
                         col = half3(0.0);
                         half3 c1 = sampleAt(sp + disp);
                         col.r += c1.r / 3.5;
@@ -2666,35 +2813,46 @@ object GlassDock {
                     } else {
                         col = sampleAt(sp);
                     }
-                    // vibrancy: saturation 1.5 (Kyant), no brightness lift
+                    // 五层:中心柔(预模糊)边缘清(锐图折射);
+                    // 药丸模糊比0.42,比胶囊更透
+                    float blurAmt = smoothstep(edgeBandPx * 0.25,
+                        edgeBandPx * 1.6, distIn)
+                        * mix(0.92, 0.42, pillBoost);
+                    col = mix(col, sampleBlur(fragCoord),
+                        half(clamp(blurAmt, 0.0, 1.0)));
+                    // vibrancy: saturation 172% (debug-console param)
                     half luma = dot(col, half3(0.299, 0.587, 0.114));
-                    col = mix(half3(luma), col, half(1.5));
+                    col = mix(half3(luma), col, half(1.72));
+                    // adaptive contrast: tame backdrop contrast a bit
+                    col = mix(col, half3(luma), half(0.08));
                     float v = clamp(p.y / max(size.y, 1.0), 0.0, 1.0);
-                    // surface tint: Kyant container 0.4 is frosted;
-                    // clear spec -> near-zero centre, slight edge.
-                    // Pill idle = Kyant 0.10 black/white surface.
+                    float u = clamp(p.x / max(size.x, 1.0), 0.0, 1.0);
+                    // surface tint: adaptive, very faint (not frosted)
                     half3 tintTarget = bright > 0.5
                         ? half3(1.0) : half3(0.05);
                     float tintAmt = mix(
-                        0.05 + 0.08 * edge,
-                        mix(0.08, 0.02, press) + 0.06 * edge,
+                        0.04 + 0.05 * edge,
+                        mix(0.06, 0.02, press) + 0.05 * edge,
                         pillBoost);
                     col = mix(col, tintTarget, half(tintAmt));
-                    // Kyant Highlight.Default: angle-faded rim,
-                    // intensity = |dot(grad, lightDir)|^falloff,
-                    // only within ~1.5px of edge. Light from top.
-                    float rim = smoothstep(2.0, 0.0, abs(sd + 1.0));
+                    col = mix(col, half3(envColor), half(0.03));
+                    // top wide specular, follows pill/drag (specPos)
+                    float spec = exp(-pow((u - specPos) * 2.1, 2.0))
+                        * pow(clamp(1.0 - v, 0.0, 1.0), 2.0);
+                    col += half(spec * mix(0.10, 0.16, press));
+                    // Fresnel rim + angle-faded highlight (Kyant)
+                    float rim = smoothstep(2.5, 0.0, abs(sd + 1.0));
                     float hl = pow(abs(dot(grad, float2(0.0, -1.0))), 2.0);
-                    col += half(rim * hl * mix(0.35, 0.55, press));
+                    float fres = pow(edge, 3.0);
+                    col += half(rim * hl * mix(0.32, 0.52, press)
+                        + fres * 0.10 * (0.4 + 0.6 * hl));
+                    // bottom inner shadow = glass thickness
+                    col *= half(1.0 - pow(v, 3.0) * 0.13
+                        - smoothstep(0.86, 1.0, v) * 0.08);
                     col += half(pow(clamp(1.0 - v, 0.0, 1.0), 3.0) * 0.04);
-                    // alpha: clear centre (real content shows sharp),
-                    // refractive edge opaque enough to read as glass
-                    // v0.3.8 backdrop 是上移截的列表内容,中心
-                    // alpha 够高才看得见折射;后方纯色透出少,
-                    // tint 近零所以不毛
                     float alpha = mix(
-                        mix(0.58, 0.94, pow(edge, 1.5)),
-                        mix(mix(0.42, 0.62, press), 0.95, pow(edge, 1.5)),
+                        mix(0.72, 0.96, pow(edge, 1.5)),
+                        mix(mix(0.50, 0.68, press), 0.96, pow(edge, 1.5)),
                         pillBoost);
                     half3 pc = clamp(col, half3(0.0), half3(1.0))
                         * half(alpha);
@@ -2731,6 +2889,10 @@ object GlassDock {
         }
         cap.onPillProgress = { centerX, _ ->
             lastPillCenterX = centerX
+            // 顶部宽高光跟药丸走(v0.3.9)
+            if (cap.width > 0) {
+                glassDrawable?.specPos = (centerX / cap.width).coerceIn(0f, 1f)
+            }
             applyContinuousTint()
         }
         val ctx = root.context
@@ -2842,7 +3004,7 @@ object GlassDock {
                 cap.context.resources.displayMetrics.density, isPill = true
             ).apply { bendScale = 1.25f }
             pillDrawable = pill
-            lastBackdrop?.let { pill.setBackdrop(it, cap.pillLeftPx(), cap.pillTopPx()) }
+            lastBackdrop?.let { pill.setBackdrop(it, cap.pillLeftPx(), cap.pillTopPx(), blurBmp) }
         }
         cap.pillDrawable = pill
         for (i in 0 until itemViews.size) {
@@ -2963,6 +3125,8 @@ object GlassDock {
             pillDrawable = null
             reuseBmp?.let { if (!it.isRecycled) it.recycle() }
             reuseBmp = null; reuseCanvas = null
+            blurBmp?.let { if (!it.isRecycled) it.recycle() }
+            blurBmp = null; blurPixels = null; blurTmp = null
             lastBackdrop?.let { if (it !== reuseBmp && !it.isRecycled) it.recycle() }
             lastBackdrop = null
             (capsule?.parent as? ViewGroup)?.removeView(capsule)
